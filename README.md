@@ -111,6 +111,26 @@ Globals.FREEROAM.CCTV_AutoMaskCounts = 1        -- WD2E "automatic" mask counts 
 Globals.FREEROAM.CCTV_InMissions = 0
 ```
 
+## Add-on: GTA style HUD
+
+Controls when WD2's HUD pieces appear (the artwork itself can't be changed from scripts):
+minimap and markers only when driving, aiming, fighting or wanted (lingers `HUD_CombatLinger` s),
+crosshair only while aiming, gadget widget and district banner hidden, GTA-style cash popups.
+**Tap Z** (LB + D-pad Down) for a quick look with a cash / time / wanted card; **hold Z** toggles the mode.
+It steps aside during WD2E photo mode, security cameras, resting and respraying.
+
+```lua
+Globals.FREEROAM.HUD_Enabled = 1
+Globals.FREEROAM.HUD_MinimapOnFoot = 0   -- 1 = always show minimap
+Globals.FREEROAM.HUD_Markers = 2         -- 0 never, 1 always, 2 with minimap
+Globals.FREEROAM.HUD_ReticleOnlyAiming = 1
+Globals.FREEROAM.HUD_HideGadgets = 1
+Globals.FREEROAM.HUD_HidePopups = 1
+Globals.FREEROAM.HUD_CashPopups = 1
+Globals.FREEROAM.HUD_PeekTime = 8
+Globals.FREEROAM.HUD_CombatLinger = 6
+```
+
 ### Rebuilding
 ```
 python mod/build.py patch3_original.fat patch3_original.dat build
@@ -121,4 +141,5 @@ python mod/tests/verify_build.py patch3_original.fat patch3_original.dat build
 luajit mod/tests/test_underwater.lua mod/underwater/underwater_swim.lua
 luajit mod/tests/test_houses.lua mod/houses/houses.lua   # run from an empty folder
 luajit mod/tests/test_cctv.lua mod/cctv/cctv.lua
+luajit mod/tests/test_hud.lua mod/hud/hud.lua
 ```

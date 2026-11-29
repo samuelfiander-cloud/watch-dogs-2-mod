@@ -144,7 +144,35 @@ def addon_cctv(get, put):
     put(INPUT_XML_HASH, xml)
 
 
-ADDONS = [addon_underwater, addon_houses, addon_cctv]
+def addon_hud(get, put):
+    d = os.path.join(HERE, "hud")
+    put("domino\\freeroam\\hud.lua", crlf(open(os.path.join(d, "hud.lua")).read()))
+
+    boot = get(BOOTSTRAP)
+    anchor = b'  SCRIPT_FOCUSC = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/focus_controller.lua")\r\n'
+    boot = replace_once(boot, anchor, anchor + crlf(
+        "  \n"
+        "  --GTA STYLE HUD ADD-ON\n"
+        "  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_GTAHUD)\n"
+        '  SCRIPT_GTAHUD = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/hud.lua")\n'
+    ), "bootstrap (hud)")
+    put(BOOTSTRAP, boot)
+
+    xml = get(INPUT_XML_HASH)
+    sys_anchor = b'        <!--UNDERWATER SWIM ADD-ON: dive key-->\r\n'
+    xml = replace_once(xml, sys_anchor, crlf(
+        "        <!--GTA STYLE HUD ADD-ON-->\n"
+        '        <Binding input="kb:z" action="click" signal="hud_peek" additive="1"/>\n'
+        '        <Binding input="kb:z" action="hold" signal="hud_toggle" additive="1"/>\n'
+        '        <Binding signal="hud_peek">\n'
+        '            <Input input="pad:left_shoulder" action="press"/>\n'
+        '            <Input input="pad:down" action="press"/>\n'
+        '        </Binding>\n'
+        "\n") + sys_anchor, "input system map (hud)")
+    put(INPUT_XML_HASH, xml)
+
+
+ADDONS = [addon_underwater, addon_houses, addon_cctv, addon_hud]
 
 
 # ---------------------------------------------------------------- build
