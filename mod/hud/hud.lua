@@ -17,6 +17,17 @@
 
 export = {}
 
+local function ADDON_LOG(msg)
+  if AddonLog ~= nil then AddonLog("[HUD] " .. msg) else print("HUD: " .. msg) end
+end
+
+local function ADDON_SAFE(name, fn, ...)
+  if AddonSafe ~= nil then return AddonSafe("HUD " .. name, fn, ...) end
+  local ok, err = pcall(fn, ...)
+  if not ok then print("HUD ERROR in " .. name .. ": " .. tostring(err)) end
+  return ok, err
+end
+
 local TICK = 0.1
 local ELEMENTS = { "Minimap", "Marker", "Reticle", "Consommable", "DistrictMonitoring" }
 
@@ -25,6 +36,7 @@ local function U_Default(name, value)
 end
 
 local function U_Notify(msg, seconds)
+  ADDON_LOG("notify: " .. tostring(msg))
   if isScripthookInstalled ~= nil and isScripthookInstalled() == 1 then
     ScriptHook.ShowNotification(msg, seconds or 2)
   end
@@ -106,6 +118,7 @@ end
 
 function export:In()
   local l0
+  ADDON_LOG("ready")
   l0 = self[1]
   l0.Player = GetLocalPlayerEntityId()
   l0.Input = { "hud_peek", "hud_toggle" }
@@ -150,7 +163,7 @@ function export:Aiming()
   return PlayerIsDoingAction ~= nil and PlayerIsDoingAction(4) == 1
 end
 
-function export:Loop()
+function export:Loop_Body()
   local l0
   self = self._graph
   l0 = self[0]
@@ -217,7 +230,7 @@ function export:Loop()
   end
 end
 
-function export:KeyPressed()
+function export:KeyPressed_Body()
   local l0
   self = self._graph
   l0 = self[1]
@@ -243,5 +256,9 @@ function export:KeyPressed()
       cash and U_Money(cash) or "", tonumber(h) or 0, tonumber(m) or 0, status), F.HUD_PeekTime)
   end
 end
+
+-- error-logging wrappers for engine callbacks
+function export:Loop(...) local g = self._graph or self; ADDON_SAFE("Loop", g.Loop_Body, self, ...) end
+function export:KeyPressed(...) local g = self._graph or self; ADDON_SAFE("KeyPressed", g.KeyPressed_Body, self, ...) end
 
 _compilerVersion = 4

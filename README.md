@@ -42,7 +42,7 @@ Globals.FREEROAM.Underwater_Enabled = 1
 Globals.FREEROAM.Underwater_Speed = 0.06          -- metres per frame
 Globals.FREEROAM.Underwater_FastMultiplier = 2.2
 Globals.FREEROAM.Underwater_VerticalSpeed = 0.05
-Globals.FREEROAM.Underwater_MaxDepth = 40         -- metres below where you dived
+Globals.FREEROAM.Underwater_MaxDepth = 15         -- metres below where you dived (no seabed in places)
 Globals.FREEROAM.Underwater_Breath = 45           -- seconds, 0 = unlimited
 Globals.FREEROAM.Underwater_MouseSensitivity = 0.75
 Globals.FREEROAM.Underwater_PadSensitivity = 2.5
@@ -54,7 +54,10 @@ Globals.FREEROAM.Underwater_BodyTilt = 0          -- try 60 or -60 to lean Marcu
 Globals.FREEROAM.Underwater_Filter = "adrenaline_loop"  -- "" for no filter
 Globals.FREEROAM.Underwater_WaterLevel = -9999    -- set to the sea height to block diving on land
 Globals.FREEROAM.Underwater_ShowDebug = 1
+Globals.FREEROAM.Underwater_CameraSmoothing = 0.35  -- lower = smoother camera
 ```
+
+**Insert + B** = emergency reset if a dive ever gets stuck.
 
 ### Limits
 WD2 has no underwater animations or underwater physics, so this is a scripted dive:
@@ -130,6 +133,11 @@ Globals.FREEROAM.HUD_CashPopups = 1
 Globals.FREEROAM.HUD_PeekTime = 8
 Globals.FREEROAM.HUD_CombatLinger = 6
 ```
+
+## Log file
+
+All add-ons write `WD2_Addons_log.txt` next to `WD2E_Config.txt`: start-up info (Scripthook detected or not),
+each add-on's "ready" line, every on-screen message, and any error with the reason.
 
 ### Rebuilding
 ```

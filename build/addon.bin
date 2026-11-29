@@ -9,6 +9,7 @@
 --
 --		KEYBOARD		:	B = dive / surface,  W/A/S/D = swim,  mouse = steer,
 --							Space = up,  C or Left Ctrl = down,  Left Shift (hold) = fast
+--							Insert + B = emergency reset (if a dive ever gets stuck)
 --		GAMEPAD			:	hold R3 = dive / surface,  left stick = swim,  right stick = steer,
 --							RB = up,  LB = down,  hold L3 = fast
 --
@@ -17,6 +18,18 @@
 -- *****************************************************************************************
 
 export = {}
+
+local function LOG(msg)
+  if AddonLog ~= nil then AddonLog("[Underwater] " .. msg) else print("UNDERWATER: " .. msg) end
+end
+
+local function SAFE(name, fn, ...)
+  if AddonSafe ~= nil then return AddonSafe("Underwater " .. name, fn, ...) end
+  local ok, err = pcall(fn, ...)
+  if not ok then print("UNDERWATER ERROR in " .. name .. ": " .. tostring(err)) end
+  return ok, err
+end
+
 
 local function UW_Default(name, value)
   if Globals.FREEROAM[name] == nil then
@@ -28,7 +41,7 @@ local function UW_Notify(msg, seconds)
   if isScripthookInstalled ~= nil and isScripthookInstalled() == 1 then
     ScriptHook.ShowNotification("<font size='25'>[BULLETICON] UNDERWATER [BULLETICON]\n" .. msg .. "</font>", seconds or 3)
   end
-  print("UNDERWATER: " .. msg)
+  LOG("notify: " .. msg)
 end
 
 local function UW_Clamp(v, lo, hi)
@@ -55,7 +68,7 @@ function export:Init(cbox)
   UW_Default("Underwater_Speed", 0.06)          --metres per frame
   UW_Default("Underwater_FastMultiplier", 2.2)  --Shift / L3
   UW_Default("Underwater_VerticalSpeed", 0.05)  --metres per frame for up / down keys
-  UW_Default("Underwater_MaxDepth", 40)         --metres below the point where you dived
+  UW_Default("Underwater_MaxDepth", 15)         --metres below the point where you dived (seabed is missing in places)
   UW_Default("Underwater_Breath", 45)           --seconds, 0 = unlimited
   UW_Default("Underwater_MouseSensitivity", 0.75)
   UW_Default("Underwater_PadSensitivity", 2.5)
@@ -67,6 +80,7 @@ function export:Init(cbox)
   UW_Default("Underwater_Filter", "adrenaline_loop") --screen effect name, "" = none
   UW_Default("Underwater_WaterLevel", -9999)    -- -9999 = dive from wherever you are
   UW_Default("Underwater_ShowDebug", 1)         --show surface height when diving (helps tuning)
+  UW_Default("Underwater_CameraSmoothing", 0.35) --0..1, lower = smoother but laggier camera
   Globals.FREEROAM.UnderwaterState = 0
 
   self.Diving = 0
@@ -78,6 +92,9 @@ function export:Init(cbox)
   self.Yaw = 0
   self.Pitch = 0
   self.Breath = 0
+  self.Seconds = 0
+  self.LastFrames = 0
+  self.DeadTicks = 0
   self.Camera = nil
   self.CameraArchetype = "{fa5e98d1-9887-491b-ad84-7c250e55c299}" --same free camera WD2E photo mode uses
 
@@ -141,8 +158,9 @@ function export:In()
   local l0
   l0 = self[2]
   l0.Player = GetLocalPlayerEntityId()
-  l0.Input = "uw_toggle"
+  l0.Input = { "uw_toggle", "uw_reset" }
   l0:Enable()
+  LOG("ready")
 end
 
 function export:Event_Played()
@@ -152,12 +170,23 @@ end
 -- Input
 -- *****************************************************************************************
 
+function export:CanExit()
+  return self.Frames > 20 or self.Seconds >= 1
+end
+
 function export:TogglePressed()
+  local box = self
   self = self._graph
+  local sig = string.lower(box.eventSignal or "uw_toggle")
+  if sig == "uw_reset" then
+    LOG("emergency reset pressed (diving=" .. tostring(self.Diving) .. ")")
+    self:StopDive(1)
+    return
+  end
   if Globals.FREEROAM.Underwater_Enabled ~= 1 then return end
   if self.Diving == 0 then
     self:StartDive()
-  elseif self.Frames > 20 then
+  elseif self:CanExit() then
     self:StopDive(1)
   end
 end
@@ -171,7 +200,7 @@ function export:SwimInput()
   local vspeed = Globals.FREEROAM.Underwater_VerticalSpeed
 
   if sig == "uw_exit" then
-    if self.Frames > 20 then self:StopDive(1) end
+    if self.Diving == 1 and self:CanExit() then self:StopDive(1) end
   elseif sig == "uw_forward" then
     self.MoveForward = speed
   elseif sig == "uw_backward" then
@@ -211,6 +240,14 @@ end
 -- *****************************************************************************************
 
 function export:StartDive()
+  local ok = SAFE("StartDive", self.StartDiveInner, self)
+  if not ok then
+    UW_Notify("[CSS_RED]Dive failed to start.[CSS_END] Details in WD2_Addons_log.txt", 4)
+    self:StopDive(0) --undo whatever got done
+  end
+end
+
+function export:StartDiveInner()
   local l0
   local player = GetLocalPlayerEntityId()
   local px = GetEntityPosition(player, 0)
@@ -229,13 +266,18 @@ function export:StartDive()
   else
     self.SurfaceZ = pz
   end
+  LOG(string.format("dive start at %.2f %.2f %.2f", px, py, pz))
 
   self.Diving = 1
   self.Frames = 0
+  self.Seconds = 0
+  self.LastFrames = 0
+  self.DeadTicks = 0
   self.Fast = 0
   self.MoveForward = 0
   self.MoveRight = 0
   self.MoveUp = 0
+  self.StartX, self.StartY, self.StartZ = px, py, pz
   self.PosX = px
   self.PosY = py
   self.PosZ = self.SurfaceZ - 1.5
@@ -244,30 +286,34 @@ function export:StartDive()
   self.Breath = Globals.FREEROAM.Underwater_Breath
   Globals.FREEROAM.UnderwaterState = 1
 
-  SetPhysicsEnabled(player, 0)
-  SetEntityPosition(player, self.PosX, self.PosY, self.PosZ)
-
-  --Chase camera
-  RemoveEntity(self.Camera)
-  self.Camera = SpawnEntityFromArchetype(self.CameraArchetype, px, py, pz + 2, 0, 0, self.Yaw)
-  self:UpdateCamera()
-  FixPlayerCamera(self.Camera, Globals.FREEROAM.Underwater_CameraFOV)
-
-  --Swim controls
-  PushPlayerActionMap("underwater_swim", "DominoOverlayControl")
+  --1) controls + loops first, so movement and the exit key always work
+  SAFE("push key layer", PushPlayerActionMap, "underwater_swim", "DominoOverlayControl")
   l0 = self[3]
   l0:Disable()
   l0.Player = player
   l0.Input = { "uw_exit", "uw_forward", "uw_backward", "uw_left", "uw_right", "uw_up", "uw_down",
                "uw_fast_on", "uw_fast_off", "uw_mouse_move", "uw_pad_look", "uw_pad_move" }
   l0:Enable()
-
   l0 = self[0]
   l0.Seconds = 0.0000001
   l0:Start()
   l0 = self[1]
   l0.Seconds = 1
   l0:Start()
+
+  --2) take over Marcus
+  SetPhysicsEnabled(player, 0)
+  SetEntityPosition(player, self.PosX, self.PosY, self.PosZ)
+
+  --3) chase camera (optional: if it fails we keep the game camera)
+  local camOk = SAFE("camera", function()
+    if self.Camera ~= nil then RemoveEntity(self.Camera) end
+    self.Camera = SpawnEntityFromArchetype(self.CameraArchetype, px, py, pz + 2, 0, 0, self.Yaw)
+    self.CamX, self.CamY, self.CamZ = nil, nil, nil
+    self:UpdateCamera()
+    FixPlayerCamera(self.Camera, Globals.FREEROAM.Underwater_CameraFOV)
+  end)
+  if not camOk then self.Camera = nil end
 
   self:ApplyFilter()
   if Globals.FREEROAM.Underwater_ShowDebug == 1 then
@@ -280,24 +326,30 @@ end
 function export:StopDive(showMessage)
   local l0
   local player = GetLocalPlayerEntityId()
+  local wasDiving = self.Diving == 1
   self.Diving = 0
   Globals.FREEROAM.UnderwaterState = 0
 
-  l0 = self[3]
-  l0:Disable()
-  PopPlayerActionMap("underwater_swim")
-
-  FreePlayerCamera()
-  if self.Camera ~= nil then
-    RemoveEntity(self.Camera)
-    self.Camera = nil
+  --every step on its own so one failure can't leave you stuck
+  SAFE("stop: listener", function() self[3]:Disable() end)
+  SAFE("stop: key layer", PopPlayerActionMap, "underwater_swim")
+  SAFE("stop: camera", function()
+    FreePlayerCamera()
+    if self.Camera ~= nil then
+      RemoveEntity(self.Camera)
+      self.Camera = nil
+    end
+  end)
+  if wasDiving then
+    --back on the surface where you are, facing the way you swam
+    SAFE("stop: position", function()
+      SetEntityPosition(player, self.PosX or GetEntityPosition(player, 0), self.PosY or GetEntityPosition(player, 1), self.SurfaceZ or GetEntityPosition(player, 2))
+      SetEntityAngle(player, 0, 0, self.Yaw or GetEntityAngle(player, 2))
+    end)
   end
-
-  --Put Marcus back on the surface before giving physics back
-  SetEntityPosition(player, self.PosX or GetEntityPosition(player, 0), self.PosY or GetEntityPosition(player, 1), self.SurfaceZ or GetEntityPosition(player, 2))
-  SetEntityAngle(player, 0, 0, self.Yaw or GetEntityAngle(player, 2))
-  SetPhysicsEnabled(player, 1)
-  RealignCameraBehind(player)
+  SAFE("stop: physics", SetPhysicsEnabled, player, 1)
+  SAFE("stop: realign", RealignCameraBehind, player)
+  LOG("dive stopped (was diving=" .. tostring(wasDiving) .. ", frames=" .. tostring(self.Frames) .. ")")
 
   if showMessage == 1 then UW_Notify("Surfaced.", 1) end
 end
@@ -313,7 +365,10 @@ function export:SwimLoop()
   l0 = self[0]
   l0.Seconds = 0.0000001
   l0:Start()
+  SAFE("SwimLoop", self.SwimStep, self)
+end
 
+function export:SwimStep()
   self.Frames = self.Frames + 1
   local player = GetLocalPlayerEntityId()
   local mult = 1
@@ -351,8 +406,10 @@ function export:SwimLoop()
   if f ~= 0 then tilt = Globals.FREEROAM.Underwater_BodyTilt end
   SetEntityAngle(player, tilt, 0, self.Yaw)
 
-  self:UpdateCamera()
-  FixPlayerCamera(self.Camera, Globals.FREEROAM.Underwater_CameraFOV)
+  if self.Camera ~= nil then
+    self:UpdateCamera()
+    FixPlayerCamera(self.Camera, Globals.FREEROAM.Underwater_CameraFOV)
+  end
 
   --Consume movement, keys re-send every frame while held
   self.MoveForward = 0
@@ -367,13 +424,30 @@ function export:BreathLoop()
   l0 = self[1]
   l0.Seconds = 1
   l0:Start()
+  self.Seconds = self.Seconds + 1
 
   if Globals.FREEROAM.Wasted == 1 then
     self:StopDive(0)
     return
   end
 
-  self:ApplyFilter()
+  --watchdog: the per-frame loop must be running
+  if self.Frames == self.LastFrames then
+    self.DeadTicks = self.DeadTicks + 1
+    LOG("swim loop not running (frames=" .. self.Frames .. ", check " .. self.DeadTicks .. ")")
+    if self.DeadTicks == 1 then
+      SAFE("restart loop", function() local t = self[0]; t.Seconds = 0.0000001; t:Start() end)
+    elseif self.DeadTicks >= 3 then
+      UW_Notify("[CSS_RED]Dive stopped:[CSS_END] swim loop isn't running. Details in WD2_Addons_log.txt", 4)
+      self:StopDive(0)
+      return
+    end
+  else
+    self.DeadTicks = 0
+  end
+  self.LastFrames = self.Frames
+
+  SAFE("filter", self.ApplyFilter, self)
 
   if Globals.FREEROAM.Underwater_Breath > 0 then
     self.Breath = self.Breath - 1
@@ -400,10 +474,19 @@ function export:UpdateCamera()
   local dist = Globals.FREEROAM.Underwater_CameraDistance
   local pitch = math.rad(self.Pitch)
   local yaw = math.rad(self.Yaw + 90)
-  local cx = self.PosX - math.cos(pitch) * math.cos(yaw) * dist
-  local cy = self.PosY - math.cos(pitch) * math.sin(yaw) * dist
-  local cz = self.PosZ - math.sin(pitch) * dist + Globals.FREEROAM.Underwater_CameraHeight
-  SetEntityPosition(self.Camera, cx, cy, cz)
+  local tx = self.PosX - math.cos(pitch) * math.cos(yaw) * dist
+  local ty = self.PosY - math.cos(pitch) * math.sin(yaw) * dist
+  local tz = self.PosZ - math.sin(pitch) * dist + Globals.FREEROAM.Underwater_CameraHeight
+  --smooth the camera to hide stutter
+  local a = UW_Clamp(Globals.FREEROAM.Underwater_CameraSmoothing or 1, 0.05, 1)
+  if self.CamX == nil then
+    self.CamX, self.CamY, self.CamZ = tx, ty, tz
+  else
+    self.CamX = self.CamX + (tx - self.CamX) * a
+    self.CamY = self.CamY + (ty - self.CamY) * a
+    self.CamZ = self.CamZ + (tz - self.CamZ) * a
+  end
+  SetEntityPosition(self.Camera, self.CamX, self.CamY, self.CamZ)
   SetEntityAngle(self.Camera, self.Pitch % 360, 0, self.Yaw)
 end
 
@@ -772,6 +855,34 @@ function MultipleOR:Init(cbox)
   --Previously used for focus screen effect only, now expanded beyond that
   CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_FOCUSC)
   SCRIPT_FOCUSC = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/focus_controller.lua")
+  
+  --ADD-ONS COMMON: log file shared by all add-ons (WD2_Addons_log.txt next to WD2E_Config.txt)
+  if AddonLog == nil then
+    AddonLogPath = "WD2_Addons_log.txt"
+    for _, p in ipairs({ "WD2E_Config.txt", "../WD2E_Config.txt" }) do
+      local cf = io.open(p, "r")
+      if cf then cf:close(); AddonLogPath = (p:gsub("WD2E_Config%.txt$", "WD2_Addons_log.txt")); break end
+    end
+    local lf = io.open(AddonLogPath, "w")
+    if lf then lf:write("WD2E add-ons log, started " .. os.date() .. "\n"); lf:close() end
+    AddonLogCounts = {}
+    AddonLog = function(msg)
+      print("ADDON: " .. tostring(msg))
+      local f = io.open(AddonLogPath, "a")
+      if f then f:write(os.date("%H:%M:%S ") .. tostring(msg) .. "\n"); f:close() end
+    end
+    --run fn safely; log the first few errors of each kind instead of breaking the script
+    AddonSafe = function(name, fn, ...)
+      local ok, err = pcall(fn, ...)
+      if not ok then
+        AddonLogCounts[name] = (AddonLogCounts[name] or 0) + 1
+        if AddonLogCounts[name] <= 3 then AddonLog("ERROR in " .. name .. ": " .. tostring(err)) end
+      end
+      return ok, err
+    end
+  end
+  AddonLog("WD2E loaded. Scripthook detected = " .. tostring(Globals.FREEROAM.Scripthook_Activated) ..
+           ", Scripthook setting = " .. tostring(Globals.FREEROAM.Scripthook_Compatibility))
   
   --GTA STYLE HUD ADD-ON
   CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_GTAHUD)
@@ -2370,6 +2481,23 @@ MultipleOR = nil<?xml version="1.0" encoding="ISO-8859-1"?>
         <!--UNDERWATER SWIM ADD-ON: dive key-->
         <Binding input="kb:b" action="press" signal="uw_toggle" additive="1"/>
         <Binding input="pad:right_thumb_push" action="hold" signal="uw_toggle" additive="1"/>
+        <Binding signal="uw_reset">
+            <Input input="kb:insert" action="press"/>
+            <Input input="kb:b" action="press"/>
+        </Binding>
+        <!--swim keys, also here in case the dive layer doesn't load (only used while diving)-->
+        <Binding input="kb:w" action="update" signal="uw_forward" additive="1"/>
+        <Binding input="kb:s" action="update" signal="uw_backward" additive="1"/>
+        <Binding input="kb:a" action="update" signal="uw_left" additive="1"/>
+        <Binding input="kb:d" action="update" signal="uw_right" additive="1"/>
+        <Binding input="kb:space" action="update" signal="uw_up" additive="1"/>
+        <Binding input="kb:c" action="update" signal="uw_down" additive="1"/>
+        <Binding input="kb:lctrl" action="update" signal="uw_down" additive="1"/>
+        <Binding input="kb:lshift" action="press" signal="uw_fast_on" additive="1"/>
+        <Binding input="kb:lshift" action="release" signal="uw_fast_off" additive="1"/>
+        <Binding input="pad:left_thumb" action="update" signal="uw_pad_move" additive="1"/>
+        <Binding input="pad:right_shoulder" action="update" signal="uw_up" additive="1"/>
+        <Binding input="pad:left_shoulder" action="update" signal="uw_down" additive="1"/>
 	
   </ActionMap>
   
@@ -3755,6 +3883,17 @@ MultipleOR = nil<?xml version="1.0" encoding="ISO-8859-1"?>
 
 export = {}
 
+local function ADDON_LOG(msg)
+  if AddonLog ~= nil then AddonLog("[Houses] " .. msg) else print("Houses: " .. msg) end
+end
+
+local function ADDON_SAFE(name, fn, ...)
+  if AddonSafe ~= nil then return AddonSafe("Houses " .. name, fn, ...) end
+  local ok, err = pcall(fn, ...)
+  if not ok then print("Houses ERROR in " .. name .. ": " .. tostring(err)) end
+  return ok, err
+end
+
 local CASH_CHUNK = 30000
 local REMOVE_CASH_ITEM = "Items.12645602516295515460" --WD2E's "Remove Cash" reward, takes $30,000
 local BOUGHT_SOUND = "soundbinary/2956026554.bnk"      --WD2E's "Bought" sound
@@ -3776,6 +3915,7 @@ local function H_Default(name, value)
 end
 
 local function H_Notify(msg, seconds)
+  ADDON_LOG("notify: " .. tostring(msg))
   if isScripthookInstalled ~= nil and isScripthookInstalled() == 1 then
     ScriptHook.ShowNotification("<font size='25'>[BULLETICON] REAL ESTATE [BULLETICON]\n" .. msg .. "</font>", seconds or 4)
   end
@@ -3916,6 +4056,7 @@ end
 
 function export:In()
   local l0
+  ADDON_LOG("ready")
   l0 = self[2]
   l0.Player = GetLocalPlayerEntityId()
   l0.Input = { "house_action", "house_gohome" }
@@ -3972,7 +4113,7 @@ end
 -- Loop: "for sale" / "welcome home" prompts
 -- *****************************************************************************************
 
-function export:Loop()
+function export:Loop_Body()
   local l0
   self = self._graph
   l0 = self[0]
@@ -4007,7 +4148,7 @@ end
 -- Keys
 -- *****************************************************************************************
 
-function export:KeyPressed()
+function export:KeyPressed_Body()
   local l0
   self = self._graph
   if Globals.FREEROAM.Houses_Enabled ~= 1 then return end
@@ -4090,7 +4231,7 @@ function export:GoHome()
   l0:Start()
 end
 
-function export:Landed()
+function export:Landed_Body()
   local l0
   self = self._graph
   local id = Globals.FREEROAM.House_HomeId
@@ -4100,6 +4241,11 @@ function export:Landed()
   SetPhysicsEnabled(e, 1)
   self.Teleporting = 0
 end
+
+-- error-logging wrappers for engine callbacks
+function export:Loop(...) local g = self._graph or self; ADDON_SAFE("Loop", g.Loop_Body, self, ...) end
+function export:Landed(...) local g = self._graph or self; ADDON_SAFE("Landed", g.Landed_Body, self, ...) end
+function export:KeyPressed(...) local g = self._graph or self; ADDON_SAFE("KeyPressed", g.KeyPressed_Body, self, ...) end
 
 _compilerVersion = 4
 -- *****************************************************************************************
@@ -4761,6 +4907,17 @@ _compilerVersion = 4-- *********************************************************
 
 export = {}
 
+local function ADDON_LOG(msg)
+  if AddonLog ~= nil then AddonLog("[CCTV] " .. msg) else print("CCTV: " .. msg) end
+end
+
+local function ADDON_SAFE(name, fn, ...)
+  if AddonSafe ~= nil then return AddonSafe("CCTV " .. name, fn, ...) end
+  local ok, err = pcall(fn, ...)
+  if not ok then print("CCTV ERROR in " .. name .. ": " .. tostring(err)) end
+  return ok, err
+end
+
 local CRIMES = {
   assault = { label = "Assault",        level = 1, delay = 45, patrol = 60 },
   murder  = { label = "Murder",         level = 3, delay = 25, patrol = 120 },
@@ -4775,6 +4932,7 @@ local function C_Default(name, value)
 end
 
 local function C_Notify(msg, seconds)
+  ADDON_LOG("notify: " .. tostring(msg))
   if isScripthookInstalled ~= nil and isScripthookInstalled() == 1 then
     ScriptHook.ShowNotification("<font size='25'>[CSS_RED][BULLETICON] CCTV [BULLETICON][CSS_END]\n" .. msg .. "</font>", seconds or 4)
   end
@@ -4909,6 +5067,7 @@ end
 
 function export:In()
   local l0
+  ADDON_LOG("ready")
   l0 = self[2]
   l0.Player = GetLocalPlayerEntityId()
   l0.Input = "cctv_debug"
@@ -4977,10 +5136,10 @@ end
 -- Crimes
 -- *****************************************************************************************
 
-function export:CivKilled() local box = self; self = self._graph; self:Crime("murder", box) end
-function export:CivDowned() local box = self; self = self._graph; self:Crime("assault", box) end
-function export:CopKilled() local box = self; self = self._graph; self:Crime("copkill", box) end
-function export:CopDowned() local box = self; self = self._graph; self:Crime("copdown", box) end
+function export:CivKilled_Body() local box = self; self = self._graph; self:Crime("murder", box) end
+function export:CivDowned_Body() local box = self; self = self._graph; self:Crime("assault", box) end
+function export:CopKilled_Body() local box = self; self = self._graph; self:Crime("copkill", box) end
+function export:CopDowned_Body() local box = self; self = self._graph; self:Crime("copdown", box) end
 
 function export:Crime(kind, box)
   if not self:Active() then return end
@@ -5040,7 +5199,7 @@ end
 -- Loops
 -- *****************************************************************************************
 
-function export:Loop()
+function export:Loop_Body()
   local l0
   self = self._graph
   l0 = self[0]
@@ -5158,7 +5317,7 @@ function export:FillMonitors(slot, list, px, py)
   end
 end
 
-function export:RefreshMonitors()
+function export:RefreshMonitors_Body()
   local l0
   self = self._graph
   l0 = self[1]
@@ -5190,7 +5349,7 @@ end
 -- Debug: Insert + C
 -- *****************************************************************************************
 
-function export:DebugScan()
+function export:DebugScan_Body()
   self = self._graph
   if isScripthookInstalled == nil or isScripthookInstalled() ~= 1 then
     print("CCTV debug needs Nomad Scripthook")
@@ -5216,6 +5375,15 @@ function export:DebugScan()
   C_Notify(msg, 8)
 end
 
+-- error-logging wrappers for engine callbacks
+function export:Loop(...) local g = self._graph or self; ADDON_SAFE("Loop", g.Loop_Body, self, ...) end
+function export:RefreshMonitors(...) local g = self._graph or self; ADDON_SAFE("RefreshMonitors", g.RefreshMonitors_Body, self, ...) end
+function export:CivKilled(...) local g = self._graph or self; ADDON_SAFE("CivKilled", g.CivKilled_Body, self, ...) end
+function export:CivDowned(...) local g = self._graph or self; ADDON_SAFE("CivDowned", g.CivDowned_Body, self, ...) end
+function export:CopKilled(...) local g = self._graph or self; ADDON_SAFE("CopKilled", g.CopKilled_Body, self, ...) end
+function export:CopDowned(...) local g = self._graph or self; ADDON_SAFE("CopDowned", g.CopDowned_Body, self, ...) end
+function export:DebugScan(...) local g = self._graph or self; ADDON_SAFE("DebugScan", g.DebugScan_Body, self, ...) end
+
 _compilerVersion = 4
 -- *****************************************************************************************
 --
@@ -5236,6 +5404,17 @@ _compilerVersion = 4
 
 export = {}
 
+local function ADDON_LOG(msg)
+  if AddonLog ~= nil then AddonLog("[HUD] " .. msg) else print("HUD: " .. msg) end
+end
+
+local function ADDON_SAFE(name, fn, ...)
+  if AddonSafe ~= nil then return AddonSafe("HUD " .. name, fn, ...) end
+  local ok, err = pcall(fn, ...)
+  if not ok then print("HUD ERROR in " .. name .. ": " .. tostring(err)) end
+  return ok, err
+end
+
 local TICK = 0.1
 local ELEMENTS = { "Minimap", "Marker", "Reticle", "Consommable", "DistrictMonitoring" }
 
@@ -5244,6 +5423,7 @@ local function U_Default(name, value)
 end
 
 local function U_Notify(msg, seconds)
+  ADDON_LOG("notify: " .. tostring(msg))
   if isScripthookInstalled ~= nil and isScripthookInstalled() == 1 then
     ScriptHook.ShowNotification(msg, seconds or 2)
   end
@@ -5325,6 +5505,7 @@ end
 
 function export:In()
   local l0
+  ADDON_LOG("ready")
   l0 = self[1]
   l0.Player = GetLocalPlayerEntityId()
   l0.Input = { "hud_peek", "hud_toggle" }
@@ -5369,7 +5550,7 @@ function export:Aiming()
   return PlayerIsDoingAction ~= nil and PlayerIsDoingAction(4) == 1
 end
 
-function export:Loop()
+function export:Loop_Body()
   local l0
   self = self._graph
   l0 = self[0]
@@ -5436,7 +5617,7 @@ function export:Loop()
   end
 end
 
-function export:KeyPressed()
+function export:KeyPressed_Body()
   local l0
   self = self._graph
   l0 = self[1]
@@ -5462,5 +5643,9 @@ function export:KeyPressed()
       cash and U_Money(cash) or "", tonumber(h) or 0, tonumber(m) or 0, status), F.HUD_PeekTime)
   end
 end
+
+-- error-logging wrappers for engine callbacks
+function export:Loop(...) local g = self._graph or self; ADDON_SAFE("Loop", g.Loop_Body, self, ...) end
+function export:KeyPressed(...) local g = self._graph or self; ADDON_SAFE("KeyPressed", g.KeyPressed_Body, self, ...) end
 
 _compilerVersion = 4

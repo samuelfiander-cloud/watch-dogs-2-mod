@@ -9,6 +9,7 @@
 --
 --		KEYBOARD		:	B = dive / surface,  W/A/S/D = swim,  mouse = steer,
 --							Space = up,  C or Left Ctrl = down,  Left Shift (hold) = fast
+--							Insert + B = emergency reset (if a dive ever gets stuck)
 --		GAMEPAD			:	hold R3 = dive / surface,  left stick = swim,  right stick = steer,
 --							RB = up,  LB = down,  hold L3 = fast
 --
@@ -17,6 +18,18 @@
 -- *****************************************************************************************
 
 export = {}
+
+local function LOG(msg)
+  if AddonLog ~= nil then AddonLog("[Underwater] " .. msg) else print("UNDERWATER: " .. msg) end
+end
+
+local function SAFE(name, fn, ...)
+  if AddonSafe ~= nil then return AddonSafe("Underwater " .. name, fn, ...) end
+  local ok, err = pcall(fn, ...)
+  if not ok then print("UNDERWATER ERROR in " .. name .. ": " .. tostring(err)) end
+  return ok, err
+end
+
 
 local function UW_Default(name, value)
   if Globals.FREEROAM[name] == nil then
@@ -28,7 +41,7 @@ local function UW_Notify(msg, seconds)
   if isScripthookInstalled ~= nil and isScripthookInstalled() == 1 then
     ScriptHook.ShowNotification("<font size='25'>[BULLETICON] UNDERWATER [BULLETICON]\n" .. msg .. "</font>", seconds or 3)
   end
-  print("UNDERWATER: " .. msg)
+  LOG("notify: " .. msg)
 end
 
 local function UW_Clamp(v, lo, hi)
@@ -55,7 +68,7 @@ function export:Init(cbox)
   UW_Default("Underwater_Speed", 0.06)          --metres per frame
   UW_Default("Underwater_FastMultiplier", 2.2)  --Shift / L3
   UW_Default("Underwater_VerticalSpeed", 0.05)  --metres per frame for up / down keys
-  UW_Default("Underwater_MaxDepth", 40)         --metres below the point where you dived
+  UW_Default("Underwater_MaxDepth", 15)         --metres below the point where you dived (seabed is missing in places)
   UW_Default("Underwater_Breath", 45)           --seconds, 0 = unlimited
   UW_Default("Underwater_MouseSensitivity", 0.75)
   UW_Default("Underwater_PadSensitivity", 2.5)
@@ -67,6 +80,7 @@ function export:Init(cbox)
   UW_Default("Underwater_Filter", "adrenaline_loop") --screen effect name, "" = none
   UW_Default("Underwater_WaterLevel", -9999)    -- -9999 = dive from wherever you are
   UW_Default("Underwater_ShowDebug", 1)         --show surface height when diving (helps tuning)
+  UW_Default("Underwater_CameraSmoothing", 0.35) --0..1, lower = smoother but laggier camera
   Globals.FREEROAM.UnderwaterState = 0
 
   self.Diving = 0
@@ -78,6 +92,9 @@ function export:Init(cbox)
   self.Yaw = 0
   self.Pitch = 0
   self.Breath = 0
+  self.Seconds = 0
+  self.LastFrames = 0
+  self.DeadTicks = 0
   self.Camera = nil
   self.CameraArchetype = "{fa5e98d1-9887-491b-ad84-7c250e55c299}" --same free camera WD2E photo mode uses
 
@@ -141,8 +158,9 @@ function export:In()
   local l0
   l0 = self[2]
   l0.Player = GetLocalPlayerEntityId()
-  l0.Input = "uw_toggle"
+  l0.Input = { "uw_toggle", "uw_reset" }
   l0:Enable()
+  LOG("ready")
 end
 
 function export:Event_Played()
@@ -152,12 +170,23 @@ end
 -- Input
 -- *****************************************************************************************
 
+function export:CanExit()
+  return self.Frames > 20 or self.Seconds >= 1
+end
+
 function export:TogglePressed()
+  local box = self
   self = self._graph
+  local sig = string.lower(box.eventSignal or "uw_toggle")
+  if sig == "uw_reset" then
+    LOG("emergency reset pressed (diving=" .. tostring(self.Diving) .. ")")
+    self:StopDive(1)
+    return
+  end
   if Globals.FREEROAM.Underwater_Enabled ~= 1 then return end
   if self.Diving == 0 then
     self:StartDive()
-  elseif self.Frames > 20 then
+  elseif self:CanExit() then
     self:StopDive(1)
   end
 end
@@ -171,7 +200,7 @@ function export:SwimInput()
   local vspeed = Globals.FREEROAM.Underwater_VerticalSpeed
 
   if sig == "uw_exit" then
-    if self.Frames > 20 then self:StopDive(1) end
+    if self.Diving == 1 and self:CanExit() then self:StopDive(1) end
   elseif sig == "uw_forward" then
     self.MoveForward = speed
   elseif sig == "uw_backward" then
@@ -211,6 +240,14 @@ end
 -- *****************************************************************************************
 
 function export:StartDive()
+  local ok = SAFE("StartDive", self.StartDiveInner, self)
+  if not ok then
+    UW_Notify("[CSS_RED]Dive failed to start.[CSS_END] Details in WD2_Addons_log.txt", 4)
+    self:StopDive(0) --undo whatever got done
+  end
+end
+
+function export:StartDiveInner()
   local l0
   local player = GetLocalPlayerEntityId()
   local px = GetEntityPosition(player, 0)
@@ -229,13 +266,18 @@ function export:StartDive()
   else
     self.SurfaceZ = pz
   end
+  LOG(string.format("dive start at %.2f %.2f %.2f", px, py, pz))
 
   self.Diving = 1
   self.Frames = 0
+  self.Seconds = 0
+  self.LastFrames = 0
+  self.DeadTicks = 0
   self.Fast = 0
   self.MoveForward = 0
   self.MoveRight = 0
   self.MoveUp = 0
+  self.StartX, self.StartY, self.StartZ = px, py, pz
   self.PosX = px
   self.PosY = py
   self.PosZ = self.SurfaceZ - 1.5
@@ -244,30 +286,34 @@ function export:StartDive()
   self.Breath = Globals.FREEROAM.Underwater_Breath
   Globals.FREEROAM.UnderwaterState = 1
 
-  SetPhysicsEnabled(player, 0)
-  SetEntityPosition(player, self.PosX, self.PosY, self.PosZ)
-
-  --Chase camera
-  RemoveEntity(self.Camera)
-  self.Camera = SpawnEntityFromArchetype(self.CameraArchetype, px, py, pz + 2, 0, 0, self.Yaw)
-  self:UpdateCamera()
-  FixPlayerCamera(self.Camera, Globals.FREEROAM.Underwater_CameraFOV)
-
-  --Swim controls
-  PushPlayerActionMap("underwater_swim", "DominoOverlayControl")
+  --1) controls + loops first, so movement and the exit key always work
+  SAFE("push key layer", PushPlayerActionMap, "underwater_swim", "DominoOverlayControl")
   l0 = self[3]
   l0:Disable()
   l0.Player = player
   l0.Input = { "uw_exit", "uw_forward", "uw_backward", "uw_left", "uw_right", "uw_up", "uw_down",
                "uw_fast_on", "uw_fast_off", "uw_mouse_move", "uw_pad_look", "uw_pad_move" }
   l0:Enable()
-
   l0 = self[0]
   l0.Seconds = 0.0000001
   l0:Start()
   l0 = self[1]
   l0.Seconds = 1
   l0:Start()
+
+  --2) take over Marcus
+  SetPhysicsEnabled(player, 0)
+  SetEntityPosition(player, self.PosX, self.PosY, self.PosZ)
+
+  --3) chase camera (optional: if it fails we keep the game camera)
+  local camOk = SAFE("camera", function()
+    if self.Camera ~= nil then RemoveEntity(self.Camera) end
+    self.Camera = SpawnEntityFromArchetype(self.CameraArchetype, px, py, pz + 2, 0, 0, self.Yaw)
+    self.CamX, self.CamY, self.CamZ = nil, nil, nil
+    self:UpdateCamera()
+    FixPlayerCamera(self.Camera, Globals.FREEROAM.Underwater_CameraFOV)
+  end)
+  if not camOk then self.Camera = nil end
 
   self:ApplyFilter()
   if Globals.FREEROAM.Underwater_ShowDebug == 1 then
@@ -280,24 +326,30 @@ end
 function export:StopDive(showMessage)
   local l0
   local player = GetLocalPlayerEntityId()
+  local wasDiving = self.Diving == 1
   self.Diving = 0
   Globals.FREEROAM.UnderwaterState = 0
 
-  l0 = self[3]
-  l0:Disable()
-  PopPlayerActionMap("underwater_swim")
-
-  FreePlayerCamera()
-  if self.Camera ~= nil then
-    RemoveEntity(self.Camera)
-    self.Camera = nil
+  --every step on its own so one failure can't leave you stuck
+  SAFE("stop: listener", function() self[3]:Disable() end)
+  SAFE("stop: key layer", PopPlayerActionMap, "underwater_swim")
+  SAFE("stop: camera", function()
+    FreePlayerCamera()
+    if self.Camera ~= nil then
+      RemoveEntity(self.Camera)
+      self.Camera = nil
+    end
+  end)
+  if wasDiving then
+    --back on the surface where you are, facing the way you swam
+    SAFE("stop: position", function()
+      SetEntityPosition(player, self.PosX or GetEntityPosition(player, 0), self.PosY or GetEntityPosition(player, 1), self.SurfaceZ or GetEntityPosition(player, 2))
+      SetEntityAngle(player, 0, 0, self.Yaw or GetEntityAngle(player, 2))
+    end)
   end
-
-  --Put Marcus back on the surface before giving physics back
-  SetEntityPosition(player, self.PosX or GetEntityPosition(player, 0), self.PosY or GetEntityPosition(player, 1), self.SurfaceZ or GetEntityPosition(player, 2))
-  SetEntityAngle(player, 0, 0, self.Yaw or GetEntityAngle(player, 2))
-  SetPhysicsEnabled(player, 1)
-  RealignCameraBehind(player)
+  SAFE("stop: physics", SetPhysicsEnabled, player, 1)
+  SAFE("stop: realign", RealignCameraBehind, player)
+  LOG("dive stopped (was diving=" .. tostring(wasDiving) .. ", frames=" .. tostring(self.Frames) .. ")")
 
   if showMessage == 1 then UW_Notify("Surfaced.", 1) end
 end
@@ -313,7 +365,10 @@ function export:SwimLoop()
   l0 = self[0]
   l0.Seconds = 0.0000001
   l0:Start()
+  SAFE("SwimLoop", self.SwimStep, self)
+end
 
+function export:SwimStep()
   self.Frames = self.Frames + 1
   local player = GetLocalPlayerEntityId()
   local mult = 1
@@ -351,8 +406,10 @@ function export:SwimLoop()
   if f ~= 0 then tilt = Globals.FREEROAM.Underwater_BodyTilt end
   SetEntityAngle(player, tilt, 0, self.Yaw)
 
-  self:UpdateCamera()
-  FixPlayerCamera(self.Camera, Globals.FREEROAM.Underwater_CameraFOV)
+  if self.Camera ~= nil then
+    self:UpdateCamera()
+    FixPlayerCamera(self.Camera, Globals.FREEROAM.Underwater_CameraFOV)
+  end
 
   --Consume movement, keys re-send every frame while held
   self.MoveForward = 0
@@ -367,13 +424,30 @@ function export:BreathLoop()
   l0 = self[1]
   l0.Seconds = 1
   l0:Start()
+  self.Seconds = self.Seconds + 1
 
   if Globals.FREEROAM.Wasted == 1 then
     self:StopDive(0)
     return
   end
 
-  self:ApplyFilter()
+  --watchdog: the per-frame loop must be running
+  if self.Frames == self.LastFrames then
+    self.DeadTicks = self.DeadTicks + 1
+    LOG("swim loop not running (frames=" .. self.Frames .. ", check " .. self.DeadTicks .. ")")
+    if self.DeadTicks == 1 then
+      SAFE("restart loop", function() local t = self[0]; t.Seconds = 0.0000001; t:Start() end)
+    elseif self.DeadTicks >= 3 then
+      UW_Notify("[CSS_RED]Dive stopped:[CSS_END] swim loop isn't running. Details in WD2_Addons_log.txt", 4)
+      self:StopDive(0)
+      return
+    end
+  else
+    self.DeadTicks = 0
+  end
+  self.LastFrames = self.Frames
+
+  SAFE("filter", self.ApplyFilter, self)
 
   if Globals.FREEROAM.Underwater_Breath > 0 then
     self.Breath = self.Breath - 1
@@ -400,10 +474,19 @@ function export:UpdateCamera()
   local dist = Globals.FREEROAM.Underwater_CameraDistance
   local pitch = math.rad(self.Pitch)
   local yaw = math.rad(self.Yaw + 90)
-  local cx = self.PosX - math.cos(pitch) * math.cos(yaw) * dist
-  local cy = self.PosY - math.cos(pitch) * math.sin(yaw) * dist
-  local cz = self.PosZ - math.sin(pitch) * dist + Globals.FREEROAM.Underwater_CameraHeight
-  SetEntityPosition(self.Camera, cx, cy, cz)
+  local tx = self.PosX - math.cos(pitch) * math.cos(yaw) * dist
+  local ty = self.PosY - math.cos(pitch) * math.sin(yaw) * dist
+  local tz = self.PosZ - math.sin(pitch) * dist + Globals.FREEROAM.Underwater_CameraHeight
+  --smooth the camera to hide stutter
+  local a = UW_Clamp(Globals.FREEROAM.Underwater_CameraSmoothing or 1, 0.05, 1)
+  if self.CamX == nil then
+    self.CamX, self.CamY, self.CamZ = tx, ty, tz
+  else
+    self.CamX = self.CamX + (tx - self.CamX) * a
+    self.CamY = self.CamY + (ty - self.CamY) * a
+    self.CamZ = self.CamZ + (tz - self.CamZ) * a
+  end
+  SetEntityPosition(self.Camera, self.CamX, self.CamY, self.CamZ)
   SetEntityAngle(self.Camera, self.Pitch % 360, 0, self.Yaw)
 end
 

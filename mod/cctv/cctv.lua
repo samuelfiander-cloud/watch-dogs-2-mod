@@ -17,6 +17,17 @@
 
 export = {}
 
+local function ADDON_LOG(msg)
+  if AddonLog ~= nil then AddonLog("[CCTV] " .. msg) else print("CCTV: " .. msg) end
+end
+
+local function ADDON_SAFE(name, fn, ...)
+  if AddonSafe ~= nil then return AddonSafe("CCTV " .. name, fn, ...) end
+  local ok, err = pcall(fn, ...)
+  if not ok then print("CCTV ERROR in " .. name .. ": " .. tostring(err)) end
+  return ok, err
+end
+
 local CRIMES = {
   assault = { label = "Assault",        level = 1, delay = 45, patrol = 60 },
   murder  = { label = "Murder",         level = 3, delay = 25, patrol = 120 },
@@ -31,6 +42,7 @@ local function C_Default(name, value)
 end
 
 local function C_Notify(msg, seconds)
+  ADDON_LOG("notify: " .. tostring(msg))
   if isScripthookInstalled ~= nil and isScripthookInstalled() == 1 then
     ScriptHook.ShowNotification("<font size='25'>[CSS_RED][BULLETICON] CCTV [BULLETICON][CSS_END]\n" .. msg .. "</font>", seconds or 4)
   end
@@ -165,6 +177,7 @@ end
 
 function export:In()
   local l0
+  ADDON_LOG("ready")
   l0 = self[2]
   l0.Player = GetLocalPlayerEntityId()
   l0.Input = "cctv_debug"
@@ -233,10 +246,10 @@ end
 -- Crimes
 -- *****************************************************************************************
 
-function export:CivKilled() local box = self; self = self._graph; self:Crime("murder", box) end
-function export:CivDowned() local box = self; self = self._graph; self:Crime("assault", box) end
-function export:CopKilled() local box = self; self = self._graph; self:Crime("copkill", box) end
-function export:CopDowned() local box = self; self = self._graph; self:Crime("copdown", box) end
+function export:CivKilled_Body() local box = self; self = self._graph; self:Crime("murder", box) end
+function export:CivDowned_Body() local box = self; self = self._graph; self:Crime("assault", box) end
+function export:CopKilled_Body() local box = self; self = self._graph; self:Crime("copkill", box) end
+function export:CopDowned_Body() local box = self; self = self._graph; self:Crime("copdown", box) end
 
 function export:Crime(kind, box)
   if not self:Active() then return end
@@ -296,7 +309,7 @@ end
 -- Loops
 -- *****************************************************************************************
 
-function export:Loop()
+function export:Loop_Body()
   local l0
   self = self._graph
   l0 = self[0]
@@ -414,7 +427,7 @@ function export:FillMonitors(slot, list, px, py)
   end
 end
 
-function export:RefreshMonitors()
+function export:RefreshMonitors_Body()
   local l0
   self = self._graph
   l0 = self[1]
@@ -446,7 +459,7 @@ end
 -- Debug: Insert + C
 -- *****************************************************************************************
 
-function export:DebugScan()
+function export:DebugScan_Body()
   self = self._graph
   if isScripthookInstalled == nil or isScripthookInstalled() ~= 1 then
     print("CCTV debug needs Nomad Scripthook")
@@ -471,5 +484,14 @@ function export:DebugScan()
   if #other > 0 then msg = msg .. "\nOther 'cam' objects: " .. table.concat(other, ", ") end
   C_Notify(msg, 8)
 end
+
+-- error-logging wrappers for engine callbacks
+function export:Loop(...) local g = self._graph or self; ADDON_SAFE("Loop", g.Loop_Body, self, ...) end
+function export:RefreshMonitors(...) local g = self._graph or self; ADDON_SAFE("RefreshMonitors", g.RefreshMonitors_Body, self, ...) end
+function export:CivKilled(...) local g = self._graph or self; ADDON_SAFE("CivKilled", g.CivKilled_Body, self, ...) end
+function export:CivDowned(...) local g = self._graph or self; ADDON_SAFE("CivDowned", g.CivDowned_Body, self, ...) end
+function export:CopKilled(...) local g = self._graph or self; ADDON_SAFE("CopKilled", g.CopKilled_Body, self, ...) end
+function export:CopDowned(...) local g = self._graph or self; ADDON_SAFE("CopDowned", g.CopDowned_Body, self, ...) end
+function export:DebugScan(...) local g = self._graph or self; ADDON_SAFE("DebugScan", g.DebugScan_Body, self, ...) end
 
 _compilerVersion = 4

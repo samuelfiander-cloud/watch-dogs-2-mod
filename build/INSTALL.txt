@@ -26,6 +26,8 @@ UNDERWATER CONTROLS
   Gamepad:   hold R3 = dive / surface   left stick = swim   right stick = steer
              RB = up   LB = down   hold L3 = fast
   Swimming back up to the surface, or running out of air, ends the dive.
+  Stuck? Insert + B = emergency reset (puts physics and controls back).
+  Max depth is 15 m by default - the game has no seabed in some places.
 
 BUYABLE HOUSES
   Smart House $150,000, Thruss Penthouse $240,000, CEO House $300,000 (Human Conditions DLC).
@@ -59,6 +61,20 @@ GTA STYLE HUD
              hold Z = GTA HUD on / off
   Gamepad:   LB + D-pad Down = quick look
   (WD2's HUD graphics can't be redrawn by a script - this controls WHEN things show.)
+
+LOG FILE (please send me this after testing!)
+  The add-ons now write WD2_Addons_log.txt next to WD2E_Config.txt (or in the
+  game folder). It lists what each add-on did and any error with the reason.
+  Open it with Notepad and paste it to me.
+
+LIGHTING FLICKER TEST
+  To find out if it's one of the add-ons or WD2 Extended itself:
+  1. Add these lines to WD2E_Config.txt, go to the Hackerspace:
+        Globals.FREEROAM.HUD_Enabled = 0
+        Globals.FREEROAM.CCTV_Enabled = 0
+        Globals.FREEROAM.Houses_Enabled = 0
+     Still flickering? -> run uninstall.bat and check again with plain WD2E.
+  2. Tell me which step made it stop.
 
 TEST CHECKLIST - tell me what happens for each
   [ ] Game loads to free roam without crashing

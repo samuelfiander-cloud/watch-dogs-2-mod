@@ -16,6 +16,17 @@
 
 export = {}
 
+local function ADDON_LOG(msg)
+  if AddonLog ~= nil then AddonLog("[Houses] " .. msg) else print("Houses: " .. msg) end
+end
+
+local function ADDON_SAFE(name, fn, ...)
+  if AddonSafe ~= nil then return AddonSafe("Houses " .. name, fn, ...) end
+  local ok, err = pcall(fn, ...)
+  if not ok then print("Houses ERROR in " .. name .. ": " .. tostring(err)) end
+  return ok, err
+end
+
 local CASH_CHUNK = 30000
 local REMOVE_CASH_ITEM = "Items.12645602516295515460" --WD2E's "Remove Cash" reward, takes $30,000
 local BOUGHT_SOUND = "soundbinary/2956026554.bnk"      --WD2E's "Bought" sound
@@ -37,6 +48,7 @@ local function H_Default(name, value)
 end
 
 local function H_Notify(msg, seconds)
+  ADDON_LOG("notify: " .. tostring(msg))
   if isScripthookInstalled ~= nil and isScripthookInstalled() == 1 then
     ScriptHook.ShowNotification("<font size='25'>[BULLETICON] REAL ESTATE [BULLETICON]\n" .. msg .. "</font>", seconds or 4)
   end
@@ -177,6 +189,7 @@ end
 
 function export:In()
   local l0
+  ADDON_LOG("ready")
   l0 = self[2]
   l0.Player = GetLocalPlayerEntityId()
   l0.Input = { "house_action", "house_gohome" }
@@ -233,7 +246,7 @@ end
 -- Loop: "for sale" / "welcome home" prompts
 -- *****************************************************************************************
 
-function export:Loop()
+function export:Loop_Body()
   local l0
   self = self._graph
   l0 = self[0]
@@ -268,7 +281,7 @@ end
 -- Keys
 -- *****************************************************************************************
 
-function export:KeyPressed()
+function export:KeyPressed_Body()
   local l0
   self = self._graph
   if Globals.FREEROAM.Houses_Enabled ~= 1 then return end
@@ -351,7 +364,7 @@ function export:GoHome()
   l0:Start()
 end
 
-function export:Landed()
+function export:Landed_Body()
   local l0
   self = self._graph
   local id = Globals.FREEROAM.House_HomeId
@@ -361,5 +374,10 @@ function export:Landed()
   SetPhysicsEnabled(e, 1)
   self.Teleporting = 0
 end
+
+-- error-logging wrappers for engine callbacks
+function export:Loop(...) local g = self._graph or self; ADDON_SAFE("Loop", g.Loop_Body, self, ...) end
+function export:Landed(...) local g = self._graph or self; ADDON_SAFE("Landed", g.Landed_Body, self, ...) end
+function export:KeyPressed(...) local g = self._graph or self; ADDON_SAFE("KeyPressed", g.KeyPressed_Body, self, ...) end
 
 _compilerVersion = 4

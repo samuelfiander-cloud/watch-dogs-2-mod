@@ -69,6 +69,23 @@ def addon_underwater(get, put):
         "        <!--UNDERWATER SWIM ADD-ON: dive key-->\n"
         '        <Binding input="kb:b" action="press" signal="uw_toggle" additive="1"/>\n'
         '        <Binding input="pad:right_thumb_push" action="hold" signal="uw_toggle" additive="1"/>\n'
+        '        <Binding signal="uw_reset">\n'
+        '            <Input input="kb:insert" action="press"/>\n'
+        '            <Input input="kb:b" action="press"/>\n'
+        '        </Binding>\n'
+        "        <!--swim keys, also here in case the dive layer doesn't load (only used while diving)-->\n"
+        '        <Binding input="kb:w" action="update" signal="uw_forward" additive="1"/>\n'
+        '        <Binding input="kb:s" action="update" signal="uw_backward" additive="1"/>\n'
+        '        <Binding input="kb:a" action="update" signal="uw_left" additive="1"/>\n'
+        '        <Binding input="kb:d" action="update" signal="uw_right" additive="1"/>\n'
+        '        <Binding input="kb:space" action="update" signal="uw_up" additive="1"/>\n'
+        '        <Binding input="kb:c" action="update" signal="uw_down" additive="1"/>\n'
+        '        <Binding input="kb:lctrl" action="update" signal="uw_down" additive="1"/>\n'
+        '        <Binding input="kb:lshift" action="press" signal="uw_fast_on" additive="1"/>\n'
+        '        <Binding input="kb:lshift" action="release" signal="uw_fast_off" additive="1"/>\n'
+        '        <Binding input="pad:left_thumb" action="update" signal="uw_pad_move" additive="1"/>\n'
+        '        <Binding input="pad:right_shoulder" action="update" signal="uw_up" additive="1"/>\n'
+        '        <Binding input="pad:left_shoulder" action="update" signal="uw_down" additive="1"/>\n'
     ), "input system map")
     layer_anchor = b'  <ActionMap name="photomodecamera" isLayer="1">'
     xml = replace_once(xml, layer_anchor, crlf(open(os.path.join(d, "keys.xml")).read()) + layer_anchor, "input layer")
@@ -174,7 +191,18 @@ def addon_hud(get, put):
     put(INPUT_XML_HASH, xml)
 
 
-ADDONS = [addon_underwater, addon_houses, addon_cctv, addon_hud]
+def addon_common(get, put):
+    """Shared log file + safe-call helpers, placed before all add-on scripts start."""
+    boot = get(BOOTSTRAP)
+    anchor = b'  SCRIPT_FOCUSC = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/focus_controller.lua")\r\n'
+    common = open(os.path.join(HERE, "common", "addon_log.lua")).read()
+    boot = replace_once(boot, anchor, anchor + crlf("  \n" + common), "bootstrap (common)")
+    put(BOOTSTRAP, boot)
+
+
+# addon_common must stay LAST: each add-on inserts right after the same anchor, so the
+# last one inserted ends up first in the startup script.
+ADDONS = [addon_underwater, addon_houses, addon_cctv, addon_hud, addon_common]
 
 
 # ---------------------------------------------------------------- build

@@ -42,7 +42,7 @@ local cbox = { RegisterGlobals = function() end, RegisterBox = function() end,
 dofile(path)
 local G = setmetatable({}, { __index = export })
 G:Create(cbox); G:Init(cbox); G:In()
-assert(G[2].enabled and G[2].Input == "uw_toggle")
+assert(G[2].enabled and G[2].Input[1] == "uw_toggle" and G[2].Input[2] == "uw_reset")
 
 local function press(box, sig, x, y) box.eventSignal, box.XAxisValue, box.YAxisValue = sig, x or 0, y or 0; box.InputReceived(box) end
 local function frame() local t = G[0]; if t.running then t.running = false; t.TimeElapsed(t) end end
@@ -61,7 +61,7 @@ assert(P.x ~= 100 or P.y ~= 200, "no horizontal movement")
 assert(P.x < 100, "forward direction wrong")
 -- 3. max depth clamp
 for i = 1, 2000 do press(G[3], "uw_down"); frame() end
-assert(math.abs(P.z - (0.3 - 40)) < 1e-6, "max depth not enforced, z=" .. P.z)
+assert(math.abs(P.z - (0.3 - 15)) < 1e-6, "max depth not enforced, z=" .. P.z)
 -- 4. camera follows behind and above
 assert(cam and cam.z > P.z, "camera not above player")
 -- 5. mouse steering changes yaw
@@ -89,5 +89,33 @@ Globals.FREEROAM.Underwater_Breath = 5
 local G2 = setmetatable({}, { __index = export }); G2:Create(cbox); G2:Init(cbox)
 assert(Globals.FREEROAM.Underwater_Breath == 5, "config override")
 
+-- 11. exit works after 1 second even if the swim loop never ran
+press(G[2], "uw_toggle"); assert(G.Diving == 1)
+second(); press(G[3], "uw_exit"); assert(G.Diving == 0 and P.physics == 1, "time-based exit")
+-- 12. watchdog: loop dead -> restart attempt -> dive stopped after 3 s, physics back
+press(G[2], "uw_toggle"); G[0].running = false  -- loop "dies"
+local realStart = G[0].Start; G[0].Start = function() end
+second(); second(); second()
+assert(G.Diving == 0 and P.physics == 1, "watchdog should stop a dead dive")
+G[0].Start = realStart
+-- 13. emergency reset always restores physics and controls
+press(G[2], "uw_toggle"); local b = G[2]; b.eventSignal = "uw_reset"; b.InputReceived(b)
+assert(G.Diving == 0 and P.physics == 1 and not maps.underwater_swim)
+-- 14. camera failure: dive still works with the game camera
+local realFix = FixPlayerCamera; FixPlayerCamera = function() error("camera boom") end
+press(G[2], "uw_toggle"); assert(G.Diving == 1 and G.Camera == nil and P.physics == 0, "dive should survive camera error")
+for i = 1, 30 do press(G[3], "uw_forward"); frame() end
+assert(G.Frames >= 30, "loop should run without camera")
+FixPlayerCamera = realFix; for i = 1, 10 do frame() end; press(G[3], "uw_exit"); assert(G.Diving == 0)
+-- 15. key layer missing: dive still works
+local realPush = PushPlayerActionMap; PushPlayerActionMap = function() error("no such action map") end
+press(G[2], "uw_toggle"); assert(G.Diving == 1 and P.physics == 0)
+PushPlayerActionMap = realPush; second(); press(G[2], "uw_toggle"); assert(G.Diving == 0)
+-- 16. total failure mid-start rolls back
+local realPhys = SetPhysicsEnabled; local n = 0
+SetPhysicsEnabled = function(e, v) n = n + 1; if v == 0 then error("physics boom") end; realPhys(e, v) end
+press(G[2], "uw_toggle")
+assert(G.Diving == 0 and P.physics == 1 and not maps.underwater_swim, "failed start must roll back")
+SetPhysicsEnabled = realPhys
 io.write("ALL UNDERWATER TESTS PASSED\n")
 for _, l in ipairs(log) do if l:find("notify") then io.write("  ", l, "\n") end end
