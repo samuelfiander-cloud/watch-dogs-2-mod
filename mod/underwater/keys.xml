@@ -1,0 +1,45 @@
+  <!-- ******************************************************************************** -->
+  <!-- UNDERWATER SWIM ADD-ON: key layer pushed while diving                            -->
+  <!-- Change the kb:/pad: names below to rebind.                                       -->
+  <ActionMap name="underwater_swim" isLayer="1">
+        <PcAnalog name="move_xy" device="cs">
+            <Input input="nav_up"    axis="1" invert="1"/>
+            <Input input="nav_down"  axis="1"/>
+            <Input input="nav_right" axis="0" invert="1"/>
+            <Input input="nav_left"  axis="0"/>
+        </PcAnalog>
+	  <!--Block vanilla movement, camera, jump and crouch while diving-->
+	  <Binding input="cs:move_xy" action="update" signal="" consume="1"/>
+	  <Binding input="mouse:move" action="update" signal="" consume="1"/>
+	  <Binding input="pad:left_thumb" action="update" signal="" consume="1"/>
+	  <Binding input="pad:right_thumb" action="update" signal="" consume="1"/>
+	  <Binding input="kb:space" action="press" signal="" consume="1"/>
+	  <Binding input="kb:space" action="click" signal="" consume="1"/>
+	  <Binding input="kb:space" action="hold" signal="" consume="1"/>
+	  <Binding input="kb:c" action="press" signal="" consume="1"/>
+	  <Binding input="kb:c" action="click" signal="" consume="1"/>
+	  <Binding input="kb:c" action="hold" signal="" consume="1"/>
+
+	  <!--Keyboard + mouse-->
+	  <Binding input="kb:b" action="press" signal="uw_exit" additive="1"/>
+	  <Binding input="mouse:move" action="update" signal="uw_mouse_move" additive="1"/>
+	  <Binding input="kb:w" action="update" signal="uw_forward" additive="1"/>
+	  <Binding input="kb:s" action="update" signal="uw_backward" additive="1"/>
+	  <Binding input="kb:a" action="update" signal="uw_left" additive="1"/>
+	  <Binding input="kb:d" action="update" signal="uw_right" additive="1"/>
+	  <Binding input="kb:space" action="update" signal="uw_up" additive="1"/>
+	  <Binding input="kb:c" action="update" signal="uw_down" additive="1"/>
+	  <Binding input="kb:lctrl" action="update" signal="uw_down" additive="1"/>
+	  <Binding input="kb:lshift" action="press" signal="uw_fast_on" additive="1"/>
+	  <Binding input="kb:lshift" action="release" signal="uw_fast_off" additive="1"/>
+
+	  <!--Gamepad-->
+	  <Binding input="pad:right_thumb_push" action="hold" signal="uw_exit" additive="1"/>
+	  <Binding input="pad:left_thumb" action="update" signal="uw_pad_move" additive="1"/>
+	  <Binding input="pad:right_thumb" action="update" signal="uw_pad_look" additive="1"/>
+	  <Binding input="pad:right_shoulder" action="update" signal="uw_up" additive="1"/>
+	  <Binding input="pad:left_shoulder" action="update" signal="uw_down" additive="1"/>
+	  <Binding input="pad:left_thumb_push" action="press" signal="uw_fast_on" additive="1"/>
+	  <Binding input="pad:left_thumb_push" action="release" signal="uw_fast_off" additive="1"/>
+  </ActionMap>
+

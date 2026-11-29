@@ -1,0 +1,3702 @@
+-- *****************************************************************************************
+--
+--		SCRIPT			:	underwater_swim.lua
+--		DESCRIPTION		:	Experimental underwater swimming add-on for WD2 Extended.
+--							Press the dive key while swimming to go under.
+--							The script takes over Marcus' movement (physics off),
+--							moves him in 3D, drives a chase camera, adds a screen
+--							filter and a breath timer that pushes you back up.
+--
+--		KEYBOARD		:	B = dive / surface,  W/A/S/D = swim,  mouse = steer,
+--							Space = up,  C or Left Ctrl = down,  Left Shift (hold) = fast
+--		GAMEPAD			:	hold R3 = dive / surface,  left stick = swim,  right stick = steer,
+--							RB = up,  LB = down,  hold L3 = fast
+--
+--		All settings can be overridden from WD2E_Config.txt, see README in the repo.
+--
+-- *****************************************************************************************
+
+export = {}
+
+local function UW_Default(name, value)
+  if Globals.FREEROAM[name] == nil then
+    Globals.FREEROAM[name] = value
+  end
+end
+
+local function UW_Notify(msg, seconds)
+  if isScripthookInstalled ~= nil and isScripthookInstalled() == 1 then
+    ScriptHook.ShowNotification("<font size='25'>[BULLETICON] UNDERWATER [BULLETICON]\n" .. msg .. "</font>", seconds or 3)
+  end
+  print("UNDERWATER: " .. msg)
+end
+
+local function UW_Clamp(v, lo, hi)
+  if v < lo then return lo end
+  if v > hi then return hi end
+  return v
+end
+
+function export:LuaDependencies()
+  return {}
+end
+
+function export:Create(cbox)
+  cbox:RegisterGlobals("domino/freeroam/freeroam.globals.lua")
+  cbox:RegisterBox("Domino/System/Timer_v2.lua")
+  cbox:RegisterBox("Domino/System/inputlistenermonitor_cam.lua")
+end
+
+function export:Init(cbox)
+  local l0
+
+  --Settings (only used when WD2E_Config.txt does not set them)
+  UW_Default("Underwater_Enabled", 1)
+  UW_Default("Underwater_Speed", 0.06)          --metres per frame
+  UW_Default("Underwater_FastMultiplier", 2.2)  --Shift / L3
+  UW_Default("Underwater_VerticalSpeed", 0.05)  --metres per frame for up / down keys
+  UW_Default("Underwater_MaxDepth", 40)         --metres below the point where you dived
+  UW_Default("Underwater_Breath", 45)           --seconds, 0 = unlimited
+  UW_Default("Underwater_MouseSensitivity", 0.75)
+  UW_Default("Underwater_PadSensitivity", 2.5)
+  UW_Default("Underwater_InvertPadY", 0)
+  UW_Default("Underwater_CameraDistance", 4.0)
+  UW_Default("Underwater_CameraHeight", 0.8)
+  UW_Default("Underwater_CameraFOV", 70)
+  UW_Default("Underwater_BodyTilt", 0)          --degrees Marcus leans when swimming, try 60 or -60
+  UW_Default("Underwater_Filter", "adrenaline_loop") --screen effect name, "" = none
+  UW_Default("Underwater_WaterLevel", -9999)    -- -9999 = dive from wherever you are
+  UW_Default("Underwater_ShowDebug", 1)         --show surface height when diving (helps tuning)
+  Globals.FREEROAM.UnderwaterState = 0
+
+  self.Diving = 0
+  self.Frames = 0
+  self.Fast = 0
+  self.MoveForward = 0
+  self.MoveRight = 0
+  self.MoveUp = 0
+  self.Yaw = 0
+  self.Pitch = 0
+  self.Breath = 0
+  self.Camera = nil
+  self.CameraArchetype = "{fa5e98d1-9887-491b-ad84-7c250e55c299}" --same free camera WD2E photo mode uses
+
+  --[0] per-frame movement loop
+  self[0] = cbox:CreateBox("Domino/System/Timer_v2.lua")
+  l0 = self[0]
+  l0._graph = self
+  l0.Out = DummyFunction
+  l0.Started = DummyFunction
+  l0.Stopped = DummyFunction
+  l0.Paused = DummyFunction
+  l0.Resumed = DummyFunction
+  l0.TimeElapsed = self.SwimLoop
+  l0.LoopingEnded = DummyFunction
+  l0.GotTime = DummyFunction
+
+  --[1] once-per-second breath / effects loop
+  self[1] = cbox:CreateBox("Domino/System/Timer_v2.lua")
+  l0 = self[1]
+  l0._graph = self
+  l0.Out = DummyFunction
+  l0.Started = DummyFunction
+  l0.Stopped = DummyFunction
+  l0.Paused = DummyFunction
+  l0.Resumed = DummyFunction
+  l0.TimeElapsed = self.BreathLoop
+  l0.LoopingEnded = DummyFunction
+  l0.GotTime = DummyFunction
+
+  --[2] dive key (always listening)
+  self[2] = cbox:CreateBox("Domino/System/inputlistenermonitor_cam.lua")
+  l0 = self[2]
+  l0._graph = self
+  l0.Out = DummyFunction
+  l0.Enabled = DummyFunction
+  l0.Disabled = DummyFunction
+  l0.InputReceived = self.TogglePressed
+
+  --[3] swim controls (only while diving)
+  self[3] = cbox:CreateBox("Domino/System/inputlistenermonitor_cam.lua")
+  l0 = self[3]
+  l0._graph = self
+  l0.Out = DummyFunction
+  l0.Enabled = DummyFunction
+  l0.Disabled = DummyFunction
+  l0.InputReceived = self.SwimInput
+end
+
+function export:ShutDown()
+  if self.Diving == 1 then
+    self:StopDive(0)
+  end
+  for k, v in pairs(self) do
+    if type(v) == "table" and v.ShutDown ~= self.ShutDown and v ~= self._graph and v.ShutDown ~= nil then
+      v:ShutDown()
+    end
+  end
+end
+
+function export:In()
+  local l0
+  l0 = self[2]
+  l0.Player = GetLocalPlayerEntityId()
+  l0.Input = "uw_toggle"
+  l0:Enable()
+end
+
+function export:Event_Played()
+end
+
+-- *****************************************************************************************
+-- Input
+-- *****************************************************************************************
+
+function export:TogglePressed()
+  self = self._graph
+  if Globals.FREEROAM.Underwater_Enabled ~= 1 then return end
+  if self.Diving == 0 then
+    self:StartDive()
+  elseif self.Frames > 20 then
+    self:StopDive(1)
+  end
+end
+
+function export:SwimInput()
+  local l0
+  self = self._graph
+  l0 = self[3]
+  local sig = string.lower(l0.eventSignal or "")
+  local speed = Globals.FREEROAM.Underwater_Speed
+  local vspeed = Globals.FREEROAM.Underwater_VerticalSpeed
+
+  if sig == "uw_exit" then
+    if self.Frames > 20 then self:StopDive(1) end
+  elseif sig == "uw_forward" then
+    self.MoveForward = speed
+  elseif sig == "uw_backward" then
+    self.MoveForward = -speed
+  elseif sig == "uw_left" then
+    self.MoveRight = -speed
+  elseif sig == "uw_right" then
+    self.MoveRight = speed
+  elseif sig == "uw_up" then
+    self.MoveUp = vspeed
+  elseif sig == "uw_down" then
+    self.MoveUp = -vspeed
+  elseif sig == "uw_fast_on" then
+    self.Fast = 1
+  elseif sig == "uw_fast_off" then
+    self.Fast = 0
+  elseif sig == "uw_mouse_move" then
+    local sens = Globals.FREEROAM.Underwater_MouseSensitivity
+    self.Yaw = self.Yaw - (l0.XAxisValue or 0) * sens
+    self.Pitch = UW_Clamp(self.Pitch + (l0.YAxisValue or 0) * sens, -80, 80)
+  elseif sig == "uw_pad_look" then
+    local sens = Globals.FREEROAM.Underwater_PadSensitivity
+    local y = l0.YAxisValue or 0
+    if Globals.FREEROAM.Underwater_InvertPadY == 1 then y = -y end
+    self.Yaw = self.Yaw - (l0.XAxisValue or 0) * sens
+    self.Pitch = UW_Clamp(self.Pitch + y * sens, -80, 80)
+  elseif sig == "uw_pad_move" then
+    local x = l0.XAxisValue or 0
+    local y = l0.YAxisValue or 0
+    if math.abs(x) > 0.15 then self.MoveRight = x * speed end
+    if math.abs(y) > 0.15 then self.MoveForward = y * speed end
+  end
+end
+
+-- *****************************************************************************************
+-- Start / stop
+-- *****************************************************************************************
+
+function export:StartDive()
+  local l0
+  local player = GetLocalPlayerEntityId()
+  local px = GetEntityPosition(player, 0)
+  local py = GetEntityPosition(player, 1)
+  local pz = GetEntityPosition(player, 2)
+
+  if Globals.FREEROAM.Wasted == 1 then return end
+
+  local level = Globals.FREEROAM.Underwater_WaterLevel
+  if level ~= -9999 then
+    if math.abs(pz - level) > 3 then
+      UW_Notify("You need to be swimming to dive.", 2)
+      return
+    end
+    self.SurfaceZ = level
+  else
+    self.SurfaceZ = pz
+  end
+
+  self.Diving = 1
+  self.Frames = 0
+  self.Fast = 0
+  self.MoveForward = 0
+  self.MoveRight = 0
+  self.MoveUp = 0
+  self.PosX = px
+  self.PosY = py
+  self.PosZ = self.SurfaceZ - 1.5
+  self.Yaw = GetEntityAngle(player, 2)
+  self.Pitch = -20
+  self.Breath = Globals.FREEROAM.Underwater_Breath
+  Globals.FREEROAM.UnderwaterState = 1
+
+  SetPhysicsEnabled(player, 0)
+  SetEntityPosition(player, self.PosX, self.PosY, self.PosZ)
+
+  --Chase camera
+  RemoveEntity(self.Camera)
+  self.Camera = SpawnEntityFromArchetype(self.CameraArchetype, px, py, pz + 2, 0, 0, self.Yaw)
+  self:UpdateCamera()
+  FixPlayerCamera(self.Camera, Globals.FREEROAM.Underwater_CameraFOV)
+
+  --Swim controls
+  PushPlayerActionMap("underwater_swim", "DominoOverlayControl")
+  l0 = self[3]
+  l0:Disable()
+  l0.Player = player
+  l0.Input = { "uw_exit", "uw_forward", "uw_backward", "uw_left", "uw_right", "uw_up", "uw_down",
+               "uw_fast_on", "uw_fast_off", "uw_mouse_move", "uw_pad_look", "uw_pad_move" }
+  l0:Enable()
+
+  l0 = self[0]
+  l0.Seconds = 0.0000001
+  l0:Start()
+  l0 = self[1]
+  l0.Seconds = 1
+  l0:Start()
+
+  self:ApplyFilter()
+  if Globals.FREEROAM.Underwater_ShowDebug == 1 then
+    UW_Notify(string.format("Diving! Surface height %.2f", self.SurfaceZ), 3)
+  else
+    UW_Notify("Diving!", 2)
+  end
+end
+
+function export:StopDive(showMessage)
+  local l0
+  local player = GetLocalPlayerEntityId()
+  self.Diving = 0
+  Globals.FREEROAM.UnderwaterState = 0
+
+  l0 = self[3]
+  l0:Disable()
+  PopPlayerActionMap("underwater_swim")
+
+  FreePlayerCamera()
+  if self.Camera ~= nil then
+    RemoveEntity(self.Camera)
+    self.Camera = nil
+  end
+
+  --Put Marcus back on the surface before giving physics back
+  SetEntityPosition(player, self.PosX or GetEntityPosition(player, 0), self.PosY or GetEntityPosition(player, 1), self.SurfaceZ or GetEntityPosition(player, 2))
+  SetEntityAngle(player, 0, 0, self.Yaw or GetEntityAngle(player, 2))
+  SetPhysicsEnabled(player, 1)
+  RealignCameraBehind(player)
+
+  if showMessage == 1 then UW_Notify("Surfaced.", 1) end
+end
+
+-- *****************************************************************************************
+-- Loops
+-- *****************************************************************************************
+
+function export:SwimLoop()
+  local l0
+  self = self._graph
+  if self.Diving ~= 1 then return end
+  l0 = self[0]
+  l0.Seconds = 0.0000001
+  l0:Start()
+
+  self.Frames = self.Frames + 1
+  local player = GetLocalPlayerEntityId()
+  local mult = 1
+  if self.Fast == 1 then mult = Globals.FREEROAM.Underwater_FastMultiplier end
+
+  --Direction from steering (same maths as WD2E photo mode)
+  local pitch = math.rad(self.Pitch)
+  local yaw = math.rad(self.Yaw + 90)
+  local fx = math.cos(pitch) * math.cos(yaw)
+  local fy = math.cos(pitch) * math.sin(yaw)
+  local fz = math.sin(pitch)
+  local rx = math.cos(yaw - math.pi / 2)
+  local ry = math.sin(yaw - math.pi / 2)
+
+  local f = self.MoveForward * mult
+  local r = self.MoveRight * mult
+  local u = self.MoveUp * mult
+  self.PosX = self.PosX + fx * f + rx * r
+  self.PosY = self.PosY + fy * f + ry * r
+  self.PosZ = self.PosZ + fz * f + u
+
+  --Limits
+  local bottom = self.SurfaceZ - Globals.FREEROAM.Underwater_MaxDepth
+  if self.PosZ < bottom then self.PosZ = bottom end
+  if self.PosZ > self.SurfaceZ - 0.6 then
+    if (f ~= 0 or u > 0) and self.Frames > 30 then
+      self:StopDive(1) --swam up to the surface
+      return
+    end
+    self.PosZ = self.SurfaceZ - 0.6
+  end
+
+  SetEntityPosition(player, self.PosX, self.PosY, self.PosZ)
+  local tilt = 0
+  if f ~= 0 then tilt = Globals.FREEROAM.Underwater_BodyTilt end
+  SetEntityAngle(player, tilt, 0, self.Yaw)
+
+  self:UpdateCamera()
+  FixPlayerCamera(self.Camera, Globals.FREEROAM.Underwater_CameraFOV)
+
+  --Consume movement, keys re-send every frame while held
+  self.MoveForward = 0
+  self.MoveRight = 0
+  self.MoveUp = 0
+end
+
+function export:BreathLoop()
+  local l0
+  self = self._graph
+  if self.Diving ~= 1 then return end
+  l0 = self[1]
+  l0.Seconds = 1
+  l0:Start()
+
+  if Globals.FREEROAM.Wasted == 1 then
+    self:StopDive(0)
+    return
+  end
+
+  self:ApplyFilter()
+
+  if Globals.FREEROAM.Underwater_Breath > 0 then
+    self.Breath = self.Breath - 1
+    if self.Breath == 10 then
+      UW_Notify("[CSS_RED]Running out of air![CSS_END] 10 seconds left", 2)
+    elseif self.Breath == 5 then
+      UW_Notify("[CSS_RED]5 seconds of air left![CSS_END]", 2)
+    elseif self.Breath <= 0 then
+      UW_Notify("Out of air!", 2)
+      self:StopDive(0)
+    end
+  end
+end
+
+function export:ApplyFilter()
+  local fx = Globals.FREEROAM.Underwater_Filter
+  if fx ~= nil and fx ~= "" then
+    StartPostFxOnPlayer(GetLocalPlayerEntityId(), fx, self, "Event_Played")
+  end
+end
+
+function export:UpdateCamera()
+  if self.Camera == nil then return end
+  local dist = Globals.FREEROAM.Underwater_CameraDistance
+  local pitch = math.rad(self.Pitch)
+  local yaw = math.rad(self.Yaw + 90)
+  local cx = self.PosX - math.cos(pitch) * math.cos(yaw) * dist
+  local cy = self.PosY - math.cos(pitch) * math.sin(yaw) * dist
+  local cz = self.PosZ - math.sin(pitch) * dist + Globals.FREEROAM.Underwater_CameraHeight
+  SetEntityPosition(self.Camera, cx, cy, cz)
+  SetEntityAngle(self.Camera, self.Pitch % 360, 0, self.Yaw)
+end
+
+_compilerVersion = 4
+self = { 
+  OnMessageCompleted = function() end,
+
+}
+self._type = self
+
+MultipleOR = {}
+
+ConfigFound = false
+ConfigSkillFound = false
+
+local _loadfile = loadfile
+
+function loadfile(filename)
+    local file, err = io.open(filename, "r")
+    if not file then
+        return nil, err
+    end
+
+    local source = file:read("*a")
+    file:close()
+
+    return loadstring(source, "@" .. filename)
+end
+
+function MultipleOR:Create(cbox)
+  cbox:RegisterGlobals("domino/freeroam/freeroam.globals.lua")
+  DebugMode = false --set to false for public releases
+end
+
+function MultipleOR:Init(cbox)
+  if Globals.FREEROAM.PlayerID ~= GetLocalPlayerEntityId() then
+  Globals.FREEROAM.PlayerID = GetLocalPlayerEntityId()
+  
+  local configPaths = {
+    "WD2E_Config.txt",
+    "../WD2E_Config.txt",
+  }
+
+  for _, path in ipairs(configPaths) do
+  local file = loadfile(path)
+	  if file then
+	  print("DEBUG: External settings loaded from " .. path)
+	  file()
+	  ConfigFound = true
+	  end
+  end
+  
+  local configSkillPaths = {
+    "WD2E_SkillConfig.txt",
+    "../WD2E_SkillConfig.txt",
+  }
+
+  for _, path in ipairs(configSkillPaths) do
+  local file = loadfile(path)
+	  if file then
+	  print("DEBUG: External skill settings loaded from " .. path)
+	  file()
+	  ConfigSkillFound = true
+	  end
+  end
+  
+  if ConfigFound == false then print("DEBUG: No external settings found, make sure the game folder is named 'WATCH_DOGS2' or 'Watch_Dogs 2' or 'Watch Dogs 2'. Using default values...") end
+  if ConfigSkillFound == false then print("DEBUG: No external skill settings found. Using default values...") end
+ 
+  --Another way of loading settings incase the original one fails
+  --This loads WD2E_Config.txt from inside the patch folder
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_CONFIG2)
+  SCRIPT_CONFIG2 = CDominoManager_GetInstance():SpawnDominoEntity("WD2E_Config.txt")  
+
+  --Do Scripthook Check
+  Globals.FREEROAM.Scripthook_Activated = doScripthookCheck() or 0
+  
+  --current_dir=io.popen"cd":read'*l' print(current_dir)
+  --print(current_dir)
+ 
+  --Overwrite DLC status
+  
+  local gameDLCPaths = {
+    "",
+    "..\\",
+  }
+
+  local dlcs = {
+	  {
+		  file = "data_win64\/dlc/dlc2/dlc2.dat",
+		  flag = "Human_Conditions_DLC_Enabled",
+		  name = "Human Conditions",
+	  },
+	  {
+		  file = "data_win64/dlc/dlc3/dlc3.dat",
+		  flag = "No_Compromise_DLC_Enabled",
+		  name = "No Compromise",
+	  },
+  }
+
+  for _, gamePath in ipairs(gameDLCPaths) do
+	  for _, dlc in ipairs(dlcs) do
+	  local path = gamePath .. dlc.file
+
+		  if file_exists(path) == 1 then
+		  Globals.FREEROAM[dlc.flag] = 1
+		  print("DEBUG: Detected " .. dlc.name .. " DLC")
+		  end
+	  end
+  end
+  
+  --Let's check the date now... none of this is currently implemented btw
+  local CurrentDate = os.date("*t")
+  
+  if CurrentDate.month == 4 and CurrentDate.day == 1 then
+  Globals.FREEROAM.isAprilFools = 1
+  end
+ 
+  --Disable Hands In Pockets
+  Globals.FREEROAM.PocketsState = 0
+  --Reset Mask to automatic
+  Globals.FREEROAM.MaskState = 0
+  --Reset Focus State
+  Globals.FREEROAM.FocusState = 0
+  --Reset Focus Ping State
+  Globals.FREEROAM.FocusPing = 0
+  --Reset Ambush State
+  Globals.FREEROAM.Ambush_Check = 0
+  --Reset Vehicle Hacking State
+  Globals.FREEROAM.VehicleHackingState = 0
+  --Reset Heli Check
+  Globals.FREEROAM.IsPlayerInHelicopter = 0
+  --Reset Coop Globals
+  Globals.FREEROAM.Coop17_Activation = 0
+  Globals.FREEROAM.Coop23_Activation = 0
+  --Reset System Key
+  Globals.FREEROAM.HasSystemKey = 0
+  --Reset ctOS Scan
+  Globals.FREEROAM.ctOSScanHack = 0
+  --Reset Rest State
+  Globals.FREEROAM.RestState = 0
+  --Reset Camera State
+  Globals.FREEROAM.InSecurityCamera = 0
+  --Reset Firewall State
+  Globals.FREEROAM.Firewall_InsideArea = 0
+  --Reset Near Interior state
+  Globals.FREEROAM.NearInterior = 0
+  --Hacklock Fix
+  Globals.FREEROAM.HackLockFix = 0
+  --Reset RC Car Crosshair State, just incase
+  --Globals.FREEROAM.RC_Taser_CrosshairState = 0
+  --Reset Holster State, player always starts with weapon holstered
+  Globals.FREEROAM.WeaponHolsterState = 0
+  --Reset Digital Board hack state
+  Globals.FREEROAM.DigitalBoardHack = 0
+  --Reset Reputation Incidents
+  Globals.FREEROAM.Reputation_Incidents = 0
+  --Tree States
+  Globals.FREEROAM.Tree_Skills = 0
+  Globals.FREEROAM.Tree_Progression = 0
+  --Reset VehicleHackingState to prevent confusion...
+  Globals.FREEROAM.VehicleHackingState = 0
+  --Photomode
+  Globals.FREEROAM.PhotoMode = 0
+  Globals.FREEROAM.DisablePhotoModeOnce = 0
+  Globals.FREEROAM.CutsceneRunning = 0
+  --Reset Health Boost State and notify the user that the health boost has expired
+  if Globals.FREEROAM.RegenState == 1 then
+  Globals.FREEROAM.RegenState = 0
+  ExecuteReward_V2(GetLocalPlayerEntityId(), "Items.11686290725778124758", 1) --New notification style
+  --ShowMissionModuleIdLocalPlayer_v4("MissionList.0", "MissionNotification", "DefaultIcon", "20000504", "-1", "-1", "", 12, 1, 1, self, "OnMessageCompleted", "")
+  end
+  --Remove health boost perk on load
+  RemovePerkWithDbObjFromPlayer("PerksSinglePlayer.13280462552245302409") --Health Regen Rate
+  RemovePerkWithDbObjFromPlayer("PerksSinglePlayer.12806287266255240276") --Health Regen Delay
+  --Remove focus perk on load
+  RemovePerkWithDbObjFromPlayer("PerksSinglePlayer.13468012691430723332") --Focus Weapon Reload
+  
+  --Refill player ammo similar to vanilla game, if refill is enabled
+  --The original mechanics are done through an obj file
+  --This is a workaround so you can choose if you want to turn this on or off inside the config file, neat solution!
+  if Globals.FREEROAM.AmmoRefill_Enabled == 1 then
+  AddItem("Items.9223372048779332208", 1) --Bullet.RefillAll
+  end
+  
+  --Set Default Reputation
+  if GetItemCount(GetLocalPlayerEntityId(), "Items.13796706329378041160") == 0 then --Only when token is 0
+  SetItem("Items.13796706329378041160", 1) --Set token to 1 so this happens once per playthrough
+  SetItem("Items.12381395094839334792", 600) --600 is default reputation amount
+  end
+  
+  --Core script
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_CORE)
+  SCRIPT_CORE = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/core.lua")
+ 
+  --First Load should be the first script loaded after core script
+  --Cutting First Load for now
+  --[[
+  if IsMissionPlayed("MissionList.-9223372026502249522") == 1 then --Only trigger this code after the first mission is completed
+  --Only once per the game session
+	  if Globals.FREEROAM.FirstLoadOnce == 0 then
+		  Globals.FREEROAM.FirstLoadOnce = 1
+		  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_FIRSTLOAD)
+		  SCRIPT_FIRSTLOAD = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/first_load.lua")
+	  end
+  end
+  ]]
+  
+  --Interiors
+  --Interiors Core moved to generic loader
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_SHOPS)
+  SCRIPT_SHOPS = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/interiors_shops.lua")
+  
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_HIDEOUTS)
+  SCRIPT_HIDEOUTS = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/interiors_hideouts.lua")
+  
+  --Interiors Extra Func
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_INTERIOREXTRA)
+  SCRIPT_INTERIOREXTRA = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/extra_functions.lua")
+  
+  --Settings Reloader
+  if Globals.FREEROAM.DebugReload_Enabled == 1 then
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_RELOADER)
+  SCRIPT_RELOADER = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/reload_settings.lua")
+  end  
+  
+  --First Person script
+  if Globals.FREEROAM.First_Person_Enabled == 1 then
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_FP)
+  SCRIPT_FP = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/fp.lua")
+  end
+  
+  --Vehicle functions script
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_VEHFUNCS)
+  SCRIPT_VEHFUNCS = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/vehfuncs.lua")
+  
+  if Globals.FREEROAM.Focus_Enabled == 1 then
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_FOCUS)
+  SCRIPT_FOCUS = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/focus.lua")
+  print("FREEROAM: Focus Enabled")
+  end
+	
+  --Whistle script
+  if Globals.FREEROAM.Lure_Enabled == 1 then
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_LURE)
+  SCRIPT_LURE = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/lure.lua")
+  print("FREEROAM: Lure Enabled")
+  end
+	
+  --Additional dialogue actions
+  if Globals.FREEROAM.ExtraDialogue_Enabled == 1 then
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_EXTRADIALOGUE)
+  SCRIPT_EXTRADIALOGUE = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/extra_dialogue.lua")
+  print("FREEROAM: Extra Dialogue Enabled")
+  end
+		  
+  --Hold button to activate phone animation like WD1
+  if Globals.FREEROAM.Phone_Enabled == 1 then
+  CDominoManager_GetInstance():RegisterDominoInputListenerSignal(GetLocalPlayerEntityId(), self, "Event_ActivateSoftware", "hack_lock_start")
+  CDominoManager_GetInstance():RegisterDominoInputListenerSignal(GetLocalPlayerEntityId(), self, "Event_DeactivateSoftware", "hack_lock_stop")
+  print("FREEROAM: Phone Enabled")
+  end
+		  
+  --Toggle mask states
+  if Globals.FREEROAM.Mask_Enabled == 1 then
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_MASK)
+  SCRIPT_MASK = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/mask.lua")
+  print("FREEROAM: Mask Enabled")
+  end
+
+  --Toggle pocket states
+  if Globals.FREEROAM.Pockets_Enabled == 1 then
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_POCKETS)
+  SCRIPT_POCKETS = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/pockets.lua")
+  print("FREEROAM: Pockets Enabled")
+  elseif Globals.FREEROAM.Pockets_Enabled == 2 then --Always On
+  Globals.FREEROAM.PocketsState = 2
+  end
+  
+  --Proximity map icons for new markers
+  if Globals.FREEROAM.ProximityIcons_Enabled == 1 then  
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_PROXICONS)
+  SCRIPT_PROXICONS = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/proximity_icons.lua")
+  end
+  
+  --Health boost after drinking
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_HEALTHBOOST)
+  SCRIPT_HEALTHBOOST = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/health_boost.lua")
+  
+  --Additional phone prop screens that trigger during certain hacks like WD1
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_EXTRAPHONESCREEN)
+  SCRIPT_EXTRAPHONESCREEN = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/extra_phonescreen.lua")
+  
+  
+  --Hacking camera
+  if Globals.FREEROAM.Hack_Lock_Enabled == 1 then
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_HACKLOCK)
+  SCRIPT_HACKLOCK = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/hack_lock.lua")
+  end
+  
+  if Globals.FREEROAM.Firewall_Enabled == 1 then
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_FIREWALL)
+  SCRIPT_FIREWALL = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/firewall.lua")
+  end
+  
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_FLASHBACKS_CUTSCENES)
+  SCRIPT_FLASHBACKS_CUTSCENES = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Generic_Loader/flashbacks_cutscenes.lua")
+  
+  --Shell Game Test
+  
+  --CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_SHELLGAME)
+  --SCRIPT_SHELLGAME = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Events/shellgame.lua")
+  
+  if Globals.FREEROAM.Photo_Mode_Enabled == 1 then
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_PHOTOMODE)
+  SCRIPT_PHOTOMODE = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/photomode.lua")
+  end
+  
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_DRIVEBYWEAPON)
+  SCRIPT_DRIVEBYWEAPON = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/drivebyweapon.lua")
+  
+  --Crime Zones
+  GiveAccessID("11975775547823602937") --Add AccessID
+  BlockAccessId(GetLocalPlayerEntityId(), "AccessId.11975775547823602937") --Block that shit, unlocked in focus_controller.lua
+  
+  --Disable ctOS Masking
+  if Globals.FREEROAM.Disable_ctOSMasking == 1 then
+  SetProfilerInfoId(GetLocalPlayerEntityId(), "4294990513")
+  elseif Globals.FREEROAM.Disable_ctOSMasking == 2 then
+  SetProfilerInfoId(GetLocalPlayerEntityId(), "4294980196")
+  end
+  
+  
+  --Scripthook Specific
+  if isScripthookInstalled() == 1 then --Make sure scripthook is installed first
+	  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_RCTASER)
+	  SCRIPT_RCTASER = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/rc_taser.lua")
+	  
+	  --Reputation System
+	  if Globals.FREEROAM.Reputation_Enabled == 1 then
+	  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_REPUTATION)
+	  SCRIPT_REPUTATION = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/reputation.lua")
+	  end
+	  
+	  --ctOS Operator
+	  if Globals.FREEROAM.ctOS_Operator_Enabled == 1 then
+	  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_OPERATOR)
+	  SCRIPT_OPERATOR = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/ctos_operator.lua")
+	  end
+	  
+	  if Globals.FREEROAM.GadgetWorkbench_Enabled == 1 then
+	  --Get saved dummy item count and set it to global, this allows to save which skin you selected
+	  --Thunderball Skin
+	  MonkeyFistItem = GetItemCount(GetLocalPlayerEntityId(), "Items.13799116143782152342") or 0
+	  Globals.FREEROAM.MonkeyFistSkin = MonkeyFistItem
+	  
+	  --Laptop Skin
+	  LaptopItem = GetItemCount(GetLocalPlayerEntityId(), "Items.13711663141740776639") or 0
+	  Globals.FREEROAM.LaptopSkin = LaptopItem
+	  end
+  
+  end
+ 
+  --Controller script
+  --Handles looped code that repeats every single frame, primarily various checks related to certain features
+  --Previously used for focus screen effect only, now expanded beyond that
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_FOCUSC)
+  SCRIPT_FOCUSC = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/focus_controller.lua")
+  
+  --UNDERWATER SWIM ADD-ON
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_UNDERWATER)
+  SCRIPT_UNDERWATER = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/underwater_swim.lua")
+  
+  --Set Default Ability item
+  if GetItemCount(GetLocalPlayerEntityId(), "Items.12192426146946422170") == 0 then --Only when token is 0
+  SetItem("Items.12192426146946422170", 1) --Set token to 1 so this happens once per playthrough
+  SetLocalPlayerClothing("Items.13459285986859030891", 1, 1) --Default ability
+  SaveTheGame()
+  end
+  
+  
+	  --Debug Mode Only
+	  --Remember to wipe the _zz_debug folder before public release!!!!
+	  if DebugMode == true then
+	  --Coordinate dump, press F2
+	  CDominoManager_GetInstance():RegisterDominoInputListenerSignal(GetLocalPlayerEntityId(), self, "Event_DumpCoordinates", "debug_dump_coordinates")
+		  
+	  --Execute LUA - Tilde
+	  CDominoManager_GetInstance():RegisterDominoInputListenerSignal(GetLocalPlayerEntityId(), self, "Event_ExecLua", "toggle_console")
+		  
+	  --Archetype sniffer, press Insert + Q
+	  CDominoManager_GetInstance():RemoveDominoEntity(DEBUG_ARCHETYPESNIFFER)
+	  DEBUG_ARCHETYPESNIFFER = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/_zz_debug/_debug_archetypesniffer.lua")
+		  if Globals.FREEROAM.LocalPlayerIsADev ~= 1 then
+		  Globals.FREEROAM.LocalPlayerIsADev = 1
+		  AddStanceControlHelper("20000431", "Normal", 8) --Dev mode reminder
+		  end
+		  
+	  --Noclip
+	  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_DEVMODE_NOCLIP)
+	  SCRIPT_DEVMODE_NOCLIP = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/_zz_devmode/noclip.lua") 
+		  
+	  end
+	
+  end
+end
+
+function MultipleOR:ShutDown()
+end
+
+function MultipleOR:Input(index)
+  return self:Out()
+end
+
+function MultipleOR:Event_ExecLua(eventSignal, numAxis, XAxisValue, YAxisValue, ZAxisValue)
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_DEVMODE_EXECLUA)
+  SCRIPT_DEVMODE_EXECLUA = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/_zz_devmode/executelua.lua") 
+end
+
+function MultipleOR:Event_DumpCoordinates(eventSignal, numAxis, XAxisValue, YAxisValue, ZAxisValue)
+  file = io.open("coord.txt", "w")
+  file:write(tostring(GetEntityPosition(GetLocalPlayerEntityId(), 0)))
+  file:write(", ")
+  file:write(tostring(GetEntityPosition(GetLocalPlayerEntityId(), 1)))
+  file:write(", ")
+  file:write(tostring(GetEntityPosition(GetLocalPlayerEntityId(), 2)))
+  file:write(", 0, 0, ")
+  file:write(tostring(GetEntityAngle(GetLocalPlayerEntityId(), 2)))
+  file:close()
+end
+
+function MultipleOR:Event_OnOpened(eventSignal)
+end
+
+function MultipleOR:Event_PlayedSound(eventSignal, reason)
+end
+
+function MultipleOR:Event_ActivateSoftware(eventSignal, numAxis, XAxisValue, YAxisValue, ZAxisValue)
+  RequestUseSoftware(GetLocalPlayerEntityId(), 1)
+end
+
+function MultipleOR:Event_DeactivateSoftware(eventSignal, numAxis, XAxisValue, YAxisValue, ZAxisValue)
+  RequestUseSoftware(GetLocalPlayerEntityId(), 0)
+end
+
+function MultipleOR:Event_Played()
+end
+
+function MultipleOR:Event_Stopped()
+end
+
+-------------------------------------------------------------
+--Additional Lua Functions that expand on existing content
+-------------------------------------------------------------
+
+doesPlayerOwnDLC2 = function()
+	if Globals.FREEROAM.Human_Conditions_DLC_Enabled == 1 then
+	return true
+	else
+	return false
+	end
+end
+
+doesPlayerOwnDLC3 = function()
+	if Globals.FREEROAM.No_Compromise_DLC_Enabled == 1 then
+	return true
+	else
+	return false
+	end
+end
+
+checkInteriorDLC2 = function(missionID)
+	if doesPlayerOwnDLC2() == true then
+		if IsMissionPlayed(missionID) == 1 then
+		return 1
+		end
+	return 0
+	end
+	return 1
+end
+
+checkInteriorDLC3 = function(missionID)
+	if doesPlayerOwnDLC3() == true then
+		if IsMissionPlayed(missionID) == 1 then
+		return 1
+		end
+	return 0
+	end
+	return 1
+end
+
+doScripthookCheck = function()
+    if Globals.FREEROAM.Scripthook_Compatibility == 0 then --Force Off
+        return 0
+    elseif Globals.FREEROAM.Scripthook_Compatibility == 1 then --Auto Detect
+        local paths = {
+            {"bin/dinput8.dll", "bin/ScriptHook/core.dll"},
+            {"../bin/dinput8.dll", "../bin/ScriptHook/core.dll"},
+        }
+        for _, v in ipairs(paths) do
+            local f1 = io.open(v[1], "r")
+            local f2 = io.open(v[2], "r")
+            if f1 and f2 then
+                local size1 = f1:seek("end")
+                local size2 = f2:seek("end")
+				--print(size1)
+                f1:close()
+                f2:close()
+                if size1 ~= 46592 and size1 ~= 20480 then
+                    ExecuteReward_V2(GetLocalPlayerEntityId(), "Items.13058056751886771995", 1) --Wrong dinput notification
+                    return 0
+                end
+                if size2 ~= 1404416 then
+                    ScriptHook.ShowNotification("<font size='35'>[CSS_RED][BULLETICON] WARNING [BULLETICON][CSS_END]</font>\n<font size='25'>Old version of Nomad Scripthook detected. \nVersion R185 is required for WD2E to work properly. \nLink can be found on the mod page.</font>",11)
+                    return 0
+                end
+                return 1
+            end
+        end
+    elseif Globals.FREEROAM.Scripthook_Compatibility == 2 then --Force On
+        return 1
+    end
+    return 0
+end
+
+isScripthookInstalled = function() --Returns 1 if scripthook is installed, based on doScripthookCheck on startup
+	if Globals.FREEROAM.Scripthook_Activated == 1 then 
+	return 1
+	end
+	return 0
+end
+
+isWithAnyBuddy = function()
+	if Globals.FREEROAM.Buddy_Sitara == 1 or Globals.FREEROAM.Buddy_Wrench == 1 or Globals.FREEROAM.Buddy_Josh == 1 or Globals.FREEROAM.Buddy_Horatio == 1 or Globals.FREEROAM.Buddy_Ray == 1 or Globals.FREEROAM.Buddy_Jordi == 1  or Globals.FREEROAM.Buddy_Pearce == 1 then
+	return 1
+	end
+	return 0
+end
+
+Add = function(a)
+	if GetItemCount(GetLocalPlayerEntityId(), a) < 1 then
+	AddItem(a, 1)
+	print("LUA EXENDER: Adding item: "..a)
+	end
+end
+
+AddIfExists = function(a, b)
+	if GetItemCount(GetLocalPlayerEntityId(), a) > 0 then
+		if GetItemCount(GetLocalPlayerEntityId(), b) == 0 then
+		AddItem(b, 1)
+		print("LUA EXENDER: Adding item: "..b.." because item: "..a.." exists.")
+		end
+	end
+end
+
+AddRewardIfExists = function(a, b)
+	if GetItemCount(GetLocalPlayerEntityId(), a) > 0 then
+		if GetItemCount(GetLocalPlayerEntityId(), b) == 0 then
+		ExecuteReward_V2(GetLocalPlayerEntityId(), b, 1)
+		print("LUA EXENDER: Adding item: "..b.." because item: "..a.." exists.")
+		end
+	end
+end
+
+AddRewardSilentIfExists = function(a, b)
+	if GetItemCount(GetLocalPlayerEntityId(), a) > 0 then
+		if GetItemCount(GetLocalPlayerEntityId(), b) == 0 then
+		ExecuteReward_V2(GetLocalPlayerEntityId(), b, 0)
+		print("LUA EXENDER: Adding item SILENTLY: "..b.." because item: "..a.." exists.")
+		end
+	end
+end
+
+AddReward = function(a)
+	if GetItemCount(GetLocalPlayerEntityId(), a) < 1 then
+	ExecuteReward_V2(GetLocalPlayerEntityId(), a, 1)
+	print("LUA EXENDER: Adding item: "..a)
+	end
+end
+
+--For Vehicles
+
+AddVehicle = function(a)
+	if GetItemCount(GetLocalPlayerEntityId(), a) < 1 then
+	ExecuteReward_V2(GetLocalPlayerEntityId(), a, 1)
+	--print("LUA EXENDER: Adding vehicle: "..a)
+	end
+end
+
+MessageLoc = function(a)
+	ExecuteReward_V2(GetLocalPlayerEntityId(), a, 1)
+	print("LUA EXENDER: Message String: "..a)
+end
+
+ShowPatchSurvivalGuide = function(a, b)
+	if GetItemCount(GetLocalPlayerEntityId(), a) < 1 then --Check if fakeitem is not in inventory
+	AddItem(a, 1) --Add fake item
+	--ShowMissionModuleIdLocalPlayer_v4("MissionList.0", "MissionTutorial", "DefaultIcon", "", "", "", b, 7, 1, 1, self, "OnMessageCompleted", "") --Show Guide
+	--Replaced with a HACK due to crash issue
+	Globals.FREEROAM.SurvivalGuideID = b
+	CDominoManager_GetInstance():SpawnDominoEntity("Domino/Sounds/OpenSurvivalGuide.lua") --HACK
+	SaveTheGame()
+	end
+end
+
+DoesEntityExist = function(a)
+	xPos = GetEntityPosition(a, 0)
+	yPos = GetEntityPosition(a, 1)
+	zPos = GetEntityPosition(a, 2)
+	if xPos == 0 and yPos == 0 and zPos == 0 then
+	return false
+	else
+	return true
+	end
+end
+
+--[[
+RepositionEntity = function(a, posx, posy, posz, rotx, roty, rotz)
+SetEntityPosition(a, posx, posy, posz)
+SetEntityAngle(a, rotx, roty, rotz)
+end
+]]
+
+DebugText = function(a)
+	print(a)
+end
+
+Distance_Z = function(pos_Z, entity_id)
+    entity_id = entity_id or GetLocalPlayerEntityId()
+	dist = math.sqrt( (pos_Z-GetEntityPosition(entity_id,2))^2 )
+	return dist
+end
+
+Distance_ZE = function(base_id, entity_id)
+    entity_id = entity_id or GetLocalPlayerEntityId()
+	dist = math.sqrt( (GetEntityPosition(base_id,2)-GetEntityPosition(entity_id,2))^2 )
+	return dist
+end
+
+Distance_2D = function(pos_X, pos_Y, entity_id)
+    entity_id = entity_id or GetLocalPlayerEntityId()
+	dist = math.sqrt( (pos_X-GetEntityPosition(entity_id,0))^2 + (pos_Y-GetEntityPosition(entity_id,1))^2 )
+	return dist
+end
+
+Distance_3D = function(pos_X, pos_Y, pos_Z, entity_id)
+    entity_id = entity_id or GetLocalPlayerEntityId()
+	dist = math.sqrt( (pos_X-GetEntityPosition(entity_id,0))^2 + (pos_Y-GetEntityPosition(entity_id,1))^2 + (pos_Z-GetEntityPosition(entity_id,2))^2 )
+	return dist
+end
+
+Distance_3D_PlayerAnyDrone = function(pos_X, pos_Y, pos_Z)
+    entity_id = GetLocalPlayerEntityId()
+	if GetToyCarStatus() == 2 then
+	entity_id = GetToyCarId()
+	elseif GetFlyingDroneStatus() == 2 then
+	entity_id = GetFlyingDroneId()
+	else
+    entity_id = GetLocalPlayerEntityId()
+	end
+	dist = math.sqrt( (pos_X-GetEntityPosition(entity_id,0))^2 + (pos_Y-GetEntityPosition(entity_id,1))^2 + (pos_Z-GetEntityPosition(entity_id,2))^2 )
+	return dist
+end
+
+Distance_3D_ToyCar = function(pos_X, pos_Y, pos_Z)
+    entity_id = GetToyCarId()
+	if GetToyCarStatus() == 2 then
+	dist = math.sqrt( (pos_X-GetEntityPosition(entity_id,0))^2 + (pos_Y-GetEntityPosition(entity_id,1))^2 + (pos_Z-GetEntityPosition(entity_id,2))^2 )
+	return dist
+	end
+	
+	return 9999
+end
+
+Distance_3D_FlyingDrone = function(pos_X, pos_Y, pos_Z)
+    entity_id = GetFlyingDroneId()
+	if GetFlyingDroneStatus() == 2 then
+	dist = math.sqrt( (pos_X-GetEntityPosition(entity_id,0))^2 + (pos_Y-GetEntityPosition(entity_id,1))^2 + (pos_Z-GetEntityPosition(entity_id,2))^2 )
+	return dist
+	end
+	
+	return 9999
+end
+
+Distance_3DE = function(base_id, entity_id)
+    entity_id = entity_id or GetLocalPlayerEntityId()
+	dist = math.sqrt( (GetEntityPosition(base_id,0)-GetEntityPosition(entity_id,0))^2 + (GetEntityPosition(base_id,1)-GetEntityPosition(entity_id,1))^2 + (GetEntityPosition(base_id,2)-GetEntityPosition(entity_id,2))^2 )
+	return dist
+end
+
+Distance_Check = function(check_type, pos_X, pos_Y, pos_Z, entity_id)
+	entity_id = entity_id or GetLocalPlayerEntityId()
+	
+	if check_type == "2D" then
+	dist = Distance_2D(pos_X, pos_Y)
+	return dist
+	elseif check_type == "3D" then
+	dist = Distance_3D(pos_X, pos_Y, pos_Z)
+	return dist	
+	end
+	return 0
+end
+
+Extra_Interior_Check = function(check_type)
+	if check_type == "COOP17" then
+		if Globals.FREEROAM.Coop17_Activation == 1 then
+		return 0
+		else
+		return 1
+		end
+	elseif check_type == "COOP23" then
+		if Globals.FREEROAM.Coop23_Activation == 1 then
+		return 0
+		else
+		return 1
+		end	
+	end
+	return 1
+end
+
+GetDistanceBetweenPoints = function(pos_X, pos_Y, pos_Z, pos_X2, pos_Y2, pos_Z2)
+	dist = math.sqrt( (pos_X-pos_X2)^2 + (pos_Y-pos_Y2)^2 + (pos_Z-pos_Z2)^2 )
+	return dist
+end
+
+CheckMapIconAvailability = function(checkType)
+	if checkType == "Workbench" then
+		if isScripthookInstalled() == 1 then --Make sure scripthook is installed first
+			if Globals.FREEROAM.GadgetWorkbench_Enabled == 1 then
+			return 1
+			else
+			return 0
+			end
+		else
+		return 0
+		end
+	elseif checkType == "HideoutCheck" then
+		if Globals.FREEROAM.Hideouts_Enabled == 1 then
+		return 1
+		else
+		return 0
+		end
+	elseif checkType == "PhoneSwap" then
+		if Globals.FREEROAM.FollowersSwap_Enabled == 1 then
+		return 1
+		else
+		return 0
+		end
+	elseif checkType == "BodySwap" then
+		if Globals.FREEROAM.BodySwap_Enabled == 1 then
+		return 1
+		else
+		return 0
+		end
+	elseif checkType == "GeekStore" then
+		if Globals.FREEROAM.ClothingShops_Enabled == 1 then
+		return 1
+		else
+		return 0
+		end
+	end
+	return 1 --DEFAULT VALUE
+end
+
+--Check to make sure COOP missions aren't fucked by unlocked interiors
+--Loop through a specific entity from COOP layers, if the entity is loaded (position isn't 0) then the player is in coop mission, else they're in freeroam
+isPlayerInCOOPMission = function()
+	  --COOP Mission Areas for Check
+		  COOPEntities = {
+			"9223372046672935458", --COOP 02
+			"9223372046763360219", --COOP 04
+			"9223372047323534363", --COOP 05
+			"9223372047602670802", --COOP 06
+			"9223372048299248140", --COOP 08
+			"9223372048110736073", --COOP 09
+			"9223372048491326942", --COOP 10
+			"9223372048110736186", --COOP 12
+			"9223372048110738145", --COOP 13
+			"9223372048110736188", --COOP 14
+			"9223372048258610894", --COOP 16
+			"9223372048258612114", --COOP 17
+			"9223372048258612120", --COOP 18
+			"9223372048258612123", --COOP 20
+			"9223372048258613272", --COOP 21
+			"9223372048110776951", --COOP 22
+			"9223372048110776954", --COOP 23
+			"9223372047735318217", --COOP 24
+			"9223372048491377001" --COOP 25
+		  }
+        for x=1, #COOPEntities do
+		if (GetEntityPosition(COOPEntities[x], 2)) ~= 0 then
+		--print("A COOP Layer was detected to be loaded, the player is now in a COOP mission, therefore interiors will be disabled.")
+		return true
+		end
+	end
+	return false
+end
+
+table_contains = function(tbl, x)
+    found = false
+    for _, v in pairs(tbl) do
+        if v == x then 
+            found = true 
+        end
+    end
+    return found
+end
+
+local enemyGroups = {
+    1,  -- SFPD
+    2,  -- Corrupt Cops
+    3,  -- OPD
+    4,  -- FBI
+    5,  -- Prime
+    9,  -- Tezcas
+    11, -- Auntie Shu Boys
+    12, -- 580s
+    13, -- Umeni Zulu
+    14, -- Bratva
+    17  -- Sons Of Ragnarok
+}
+
+IsPawnInEnemyGroups = function(pawn)
+
+    for _, groupId in ipairs(enemyGroups) do
+        local npcList = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("All", groupId, "", 1, 1)
+
+        if table_contains(npcList, pawn) then
+            return 1
+        end
+    end
+
+    return 0
+end
+
+IsPawnEnemy = function(pawn, tasercheck)
+    tasercheck = tasercheck or false
+
+    -- Taser can affect everyone
+    if tasercheck and Globals.FREEROAM.RC_Taser_EnemiesOnly == 0 then
+        return 1
+    end
+
+    return IsPawnInEnemyGroups(pawn)
+end
+
+CanPawnOwnHiddenCamera = function(pawn)
+
+  NPCList_1 = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("All", 1, "", 0, 1) --Cops
+  NPCList_2 = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("All", 2, "", 0, 1) --Corrupt Cop
+  NPCList_3 = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("All", 3, "", 0, 1) --OPD
+  NPCList_4 = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("All", 4, "", 0, 1) --AFI
+  NPCList_5 = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("All", 5, "", 0, 1) --P8
+  NPCList_13 = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("All", 13, "", 0, 1) --UZulu
+  
+  if table_contains(NPCList_1, pawn) or table_contains(NPCList_2, pawn) or table_contains(NPCList_3, pawn) or table_contains(NPCList_4, pawn) or table_contains(NPCList_5, pawn) or table_contains(NPCList_13, pawn) then
+  return 1
+  end
+  return 0
+end
+
+TagAllEnemies = function(Distance)
+  NPCList_1 = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("Human", 1, "", 0, 1) --SFPD
+  NPCList_2 = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("Human", 2, "", 0, 1) --Corrupt Cops
+  NPCList_3 = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("Human", 3, "", 0, 1) --OPD
+  NPCList_4 = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("Human", 4, "", 0, 1) --FBI
+  NPCList_5 = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("Human", 5, "", 0, 1) --Prime
+  NPCList_9 = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("Human", 9, "", 0, 1) --Tezcas
+  NPCList_11 = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("Human", 11, "", 0, 1) --Auntie Shu Boys
+  NPCList_12 = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("Human", 12, "", 0, 1) --580s
+  NPCList_13 = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("Human", 13, "", 0, 1) --Umeni Zulu
+  NPCList_14 = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("Human", 14, "", 0, 1) --Bratva
+  NPCList_17 = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("Human", 17, "", 0, 1) --Sons Of Ragnarok
+  
+  TagAllEnemies_Function(NPCList_1, Distance)
+  TagAllEnemies_Function(NPCList_2, Distance)
+  TagAllEnemies_Function(NPCList_3, Distance)
+  TagAllEnemies_Function(NPCList_4, Distance)
+  TagAllEnemies_Function(NPCList_5, Distance)
+  TagAllEnemies_Function(NPCList_9, Distance)
+  TagAllEnemies_Function(NPCList_11, Distance)
+  TagAllEnemies_Function(NPCList_12, Distance)
+  TagAllEnemies_Function(NPCList_13, Distance)
+  TagAllEnemies_Function(NPCList_14, Distance)
+  TagAllEnemies_Function(NPCList_17, Distance)
+  
+end
+
+TagAllEnemies_Function = function(factionList, Distance)
+	  if #factionList > 0 then
+		  for _,v in ipairs(factionList) do
+			  if Distance_3DE(v) < Distance then
+			  SetTargetTagEntity(GetLocalPlayerEntityId(), v, 1, 0)
+			  --print("Tagging Enemy")
+			  end
+		  end
+	  end
+end
+
+IsPawnHQTalker = function(pawn)
+NPCList_Talker = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("All", 0, "HQ_Talker", 1, 0)
+NPCList_Talkers = CAIAgentManager_GetInstance():GetAIAgentsOfGroupFromLUA_v2("All", 0, "HQ_Talkers", 1, 0)
+	if table_contains(NPCList_Talker, pawn) or table_contains(NPCList_Talkers, pawn) then
+	return 1
+	end
+	return 0
+end
+
+IsToyCarTaserAvailable = function()
+  if Globals.FREEROAM.RC_Taser_Enabled == 0 then --Disabled
+  return 0
+  elseif Globals.FREEROAM.RC_Taser_Enabled == 1 then --Enabled, but buy skill
+	  if GetPlayerHasPerkWithDbObj("PerksSinglePlayer.9223372047059046893") == 1 then
+	  return 1
+	  else
+	  return 0
+	  end
+  elseif Globals.FREEROAM.RC_Taser_Enabled == 2 then --Enabled, always on
+  return 1
+  end
+end
+
+FirstPersonVehicleCheck = function(pawn)
+	if GetCurrentSeat(pawn) ~= 0 then
+	VehicleCodename = string.lower(GetEntityName(GetCurrentVehicleEntityId(pawn)))
+		if string.find(VehicleCodename, "bike") or string.find(VehicleCodename, "offroad.09") or string.find(VehicleCodename, "bicycle") or string.find(VehicleCodename, "ekart") or string.find(VehicleCodename, "rail") or string.find(VehicleCodename, "sailboat") or GetCurrentSeat(pawn) ~= 1 then
+		return 1
+		else
+		return 0
+		end
+	else
+	return 1
+	end
+end
+
+FirstPersonBikeCheck = function(pawn)
+	if GetCurrentSeat(pawn) ~= 0 then
+	VehicleCodename = string.lower(GetEntityName(GetCurrentVehicleEntityId(pawn)))
+		if string.find(VehicleCodename, "bike") or string.find(VehicleCodename, "offroad.09") or string.find(VehicleCodename, "bicycle") then
+		return 1
+		else
+		return 0
+		end
+	else
+	return 1
+	end
+end
+
+IsFirstPersonInCoverCheck = function()
+	if PlayerIsDoingAction(3) == 1 and PlayerIsDoingAction(4) ~= 1 then --Check if player is in cover but not aiming
+		if Globals.FREEROAM.First_Person_AllowCover == 1 then --Check if FP cover is enabled
+		return 0 --Player has first person cover enabled, so the function will work
+		else
+		return 1 --Player has first person cover disabled, so the function will not work
+		end
+	end
+	return 0 --Player is not in cover, set to 0
+end
+
+SaveTheGame = function()
+	ExecuteReward_V2(GetLocalPlayerEntityId(), "Items.12824076169246111962", 0) --Add empty Followers currency item which saves the game
+end
+
+OverrideMarcusModel = function(ID)
+	GraphicKitItem = "Items.12024999364003239524"
+	BodyType = "cau"
+
+	if ID == 0 then --Marcus
+	GraphicKitItem = "Items.12026672299365939172"	
+	BodyType = "ava"
+	elseif ID == 1 then --ara01
+	GraphicKitItem = "Items.12968784019246742716"
+	BodyType = "ara"
+	elseif ID == 2 then --ara02
+	GraphicKitItem = "Items.12968784019246742719"
+	BodyType = "ara"
+	elseif ID == 3 then --ara03
+	GraphicKitItem = "Items.12968784019246742718"
+	BodyType = "ara"
+	elseif ID == 4 then --ara04
+	GraphicKitItem = "Items.12968784019246742713"
+	BodyType = "ara"
+	elseif ID == 5 then --asi01
+	GraphicKitItem = "Items.13721059979474073055"
+	BodyType = "asi"
+	elseif ID == 6 then --asi02
+	GraphicKitItem = "Items.13721059979474073052"
+	BodyType = "asi"
+	elseif ID == 7 then --asi03
+	GraphicKitItem = "Items.13721059979474073053"
+	BodyType = "asi"
+	elseif ID == 8 then --asi04
+	GraphicKitItem = "Items.13721059979474073050"
+	BodyType = "asi"
+	elseif ID == 9 then --cau01
+	GraphicKitItem = "Items.13412094935003302351"
+	BodyType = "cau"
+	elseif ID == 10 then --cau02
+	GraphicKitItem = "Items.13412094935003302348"
+	BodyType = "cau"
+	elseif ID == 11 then --cau03
+	GraphicKitItem = "Items.13412094935003302349"
+	BodyType = "cau"
+	elseif ID == 12 then --cau04
+	GraphicKitItem = "Items.13412094935003302346"
+	BodyType = "cau"
+	elseif ID == 13 then --ind01
+	GraphicKitItem = "Items.13097151719609484557"
+	BodyType = "ind"
+	elseif ID == 14 then --ind02
+	GraphicKitItem = "Items.13097151719609484558"
+	BodyType = "ind"
+	elseif ID == 15 then --ind03
+	GraphicKitItem = "Items.13097151719609484559"
+	BodyType = "ind"
+	elseif ID == 16 then --ind04
+	GraphicKitItem = "Items.13097151719609484552"
+	BodyType = "ind"
+	elseif ID == 17 then --lat01
+	GraphicKitItem = "Items.13683669883587515561"
+	BodyType = "lat"
+	elseif ID == 18 then --lat02
+	GraphicKitItem = "Items.13683669883587515562"
+	BodyType = "lat"
+	elseif ID == 19 then --lat03
+	GraphicKitItem = "Items.13683669883587515563"
+	BodyType = "lat"
+	elseif ID == 20 then --lat04
+	GraphicKitItem = "Items.13683669883587515564"
+	BodyType = "lat"
+	elseif ID == 21 then --nub01
+	GraphicKitItem = "Items.13345468827051258125"
+	BodyType = "nub"
+	elseif ID == 22 then --nub02
+	GraphicKitItem = "Items.13345468827051258126"
+	BodyType = "nub"
+	elseif ID == 23 then --nub03
+	GraphicKitItem = "Items.13345468827051258127"
+	BodyType = "nub"
+	elseif ID == 24 then --nub04
+	GraphicKitItem = "Items.13345468827051258120"
+	BodyType = "nub"
+	elseif ID == 25 then --AidenPearce
+	GraphicKitItem = "Items.13102127585720170060"
+	BodyType = "pearce"
+	elseif ID == 26 then --Wrench
+	GraphicKitItem = "Items.13470543088868257490"
+	BodyType = "wrench"
+	elseif ID == 27 then --Josh
+	GraphicKitItem = "Items.11920508201353142817"
+	BodyType = "josh"
+	elseif ID == 28 then --Dusan
+	GraphicKitItem = "Items.11551347820539195610"
+	BodyType = "dusan"
+	elseif ID == 29 then --Thruss
+	GraphicKitItem = "Items.13087850506865998072"
+	BodyType = "thruss"
+	elseif ID == 30 then --Siska
+	GraphicKitItem = "Items.12182755029001211364"
+	BodyType = "siska"
+	elseif ID == 31 then --Brody
+	GraphicKitItem = "Items.13040044838490066645"
+	BodyType = "brody"
+	elseif ID == 32 then --Jordi
+	GraphicKitItem = "Items.11748653854430215007"
+	BodyType = "jordi"
+	else --Fallback
+	GraphicKitItem = "Items.13345468827051258120"
+	BodyType = "ara"
+	end
+	
+	SetLocalPlayerClothing(GraphicKitItem, 0, 1) --Base Body
+	
+	 --Overwrite Body type
+	if BodyType == "ara" then
+	SetLocalPlayerClothing("Items.11591197111982105651", 0, 1)	
+	elseif BodyType == "asi" then
+	SetLocalPlayerClothing("Items.11591198211493733996", 0, 1)		
+	elseif BodyType == "cau" then
+	SetLocalPlayerClothing("Items.11592915648656620948", 0, 1)
+	elseif BodyType == "ind" then
+	SetLocalPlayerClothing("Items.11583337802865167346", 0, 1)	
+	elseif BodyType == "lat" then
+	SetLocalPlayerClothing("Items.11580477973120758034", 0, 1)	
+	elseif BodyType == "nub" then
+	SetLocalPlayerClothing("Items.11582483482330236438", 0, 1)	
+	elseif BodyType == "ava" then
+	SetLocalPlayerClothing("Items.13001838082779239615", 0, 1)
+	elseif BodyType == "pearce" then
+	SetLocalPlayerClothing("Items.13252881069356405367", 0, 1)
+	elseif BodyType == "wrench" then
+	SetLocalPlayerClothing("Items.11652469823704518180", 0, 1) --Unique (Custom)
+	elseif BodyType == "josh" then
+	SetLocalPlayerClothing("Items.13411332334977038447", 0, 1) --Unique
+	--elseif BodyType == "horatio" then
+	--SetLocalPlayerClothing("Items.11582483482330236438", 0, 1)
+	elseif BodyType == "dusan" then
+	SetLocalPlayerClothing("Items.11592915648656620948", 0, 1)
+	elseif BodyType == "siska" then
+	SetLocalPlayerClothing("Items.12825539529898674670", 0, 1) --Unique
+	elseif BodyType == "thruss" then
+	SetLocalPlayerClothing("Items.11592915648656620948", 0, 1)
+	elseif BodyType == "brody" then
+	SetLocalPlayerClothing("Items.11592915648656620948", 0, 1)
+	elseif BodyType == "jordi" then
+	SetLocalPlayerClothing("Items.11978971964328383481", 0, 1) --Unique (Custom)
+	
+	end
+	
+	if Globals.FREEROAM.BodySwap_Voice == 1 then
+		if ID == 0 then --Marcus
+		OverrideMarcusVoice(0)
+		elseif ID == 26 then --Wrench
+		OverrideMarcusVoice(1)
+		elseif ID == 27 then --Josh
+		OverrideMarcusVoice(3)
+		elseif ID == 28 then --Dusan
+		OverrideMarcusVoice(11)
+		elseif ID == 29 then --Thruss
+		OverrideMarcusVoice(11)
+		elseif ID == 30 then --Siska
+		OverrideMarcusVoice(12)
+		elseif ID == 31 then --Brody
+		OverrideMarcusVoice(8)
+		elseif ID == 32 then --Jordi
+		OverrideMarcusVoice(9)
+		else
+		OverrideMarcusVoice(11)
+		end
+	end
+end
+
+OverrideMarcusVoice = function(ID)
+	VoiceType = "Cau"
+
+	if ID == 0 then --Marcus
+	VoiceType = "dialogactors.dialogactors.marcus"
+	elseif ID == 1 then --Wrench
+	VoiceType = "dialogactors.dialogactors.wrench"
+	elseif ID == 2 then --Sitara
+	VoiceType = "dialogactors.dialogactors.sitara"
+	elseif ID == 3 then --Josh
+	VoiceType = "dialogactors.dialogactors.josh"
+	elseif ID == 4 then --Horatio
+	VoiceType = "dialogactors.dialogactors.horatio"
+	elseif ID == 5 then --T-Bone
+	VoiceType = "dialogactors.dialogactors.t-bone"
+	elseif ID == 6 then --Lenni
+	VoiceType = "dialogactors.dialogactors.lenni"
+	elseif ID == 7 then --Miranda
+	VoiceType = "dialogactors.dialogactors.miranda"
+	elseif ID == 8 then --Brody
+	VoiceType = "dialogactors.dialogactors.brody"
+	elseif ID == 9 then --Jordi
+	VoiceType = "dialogactors.dialogactors.jordi"
+	elseif ID == 10 then --Waitress
+	VoiceType = "dialogactors.dialogactors.waitress"
+	elseif ID == 11 then --other_actor
+	VoiceType = "dialogactors.dialogactors.other_actor"
+	elseif ID == 12 then --Jimmy Siska
+	VoiceType = "dialogactors.dialogactors.jimmy_siska"
+	else --Fallback
+	VoiceType = "dialogactors.dialogactors.marcus"
+	end
+	
+	ChangePlayerGkModelFromHumanConfigAndVoiceActor("", VoiceType)
+end
+
+IsNewGamePlus = function()
+	if GetItemCount(GetLocalPlayerEntityId(), "Items.9223372045763222712") > 0 then --Check for NG+ Token
+    return true
+	end
+	return false
+end
+
+AddRandomCraftingComponent = function() --For use in dumpster diving
+--"Items.12289821104580574609" --Electronic Parts
+--"Items.11587084038288965019" --Rare Tech
+--"Items.11962193299382122012" --Chemical Component
+--"Items.13017868419249880244" --Unstable Chemical Component
+--"Items.13341658539107284396" --Found nothing
+rndcrafting = math.random(1,6)
+	if rndcrafting == 1 then --Only if value rolls 1, considered rare
+	rndcrafting2 = math.random(1,2)
+		if rndcrafting2 == 1 then 
+		ExecuteReward_V2(GetLocalPlayerEntityId(), "Items.11587084038288965019", 1)--Rare Tech
+		else
+		ExecuteReward_V2(GetLocalPlayerEntityId(), "Items.13017868419249880244", 1) --Unstable Chemical Component
+		end
+	elseif rndcrafting > 1 and rndcrafting < 3 then --Uncommon
+	ExecuteReward_V2(GetLocalPlayerEntityId(), "Items.11962193299382122012", 1) --Chemical Component
+	else --Common
+	ExecuteReward_V2(GetLocalPlayerEntityId(), "Items.12289821104580574609", 1) --Electronic Parts
+	end
+end
+
+DisableFP = function()
+  if Globals.FREEROAM.FPState == 1 then
+  Globals.FREEROAM.FPState = 0
+  ReleaseDominoCameraContext(GetLocalPlayerEntityId(), "CameraBlendListDB.9223372048779319818")
+  StartPostFxOnPlayer(GetLocalPlayerEntityId(), "nethack_transitionin", self, "Event_Played")	
+  end
+end
+
+file_exists = function(name)
+   f=io.open(name,"r")
+   if f~=nil then io.close(f) return 1 else return 0 end
+end
+
+IsEntityUnavailableHackArea = function (e)
+--  288.838989, 924.687805, 14.865940 Wrench Garage
+--  317.750488, 1105.583008, 15.145598 Sitara Pawnshop
+--  277.620056, -1982.930176, 48.536884 Alcatraz
+--  3141.168945, -1847.478760, 23.889738 Barge
+--  1321.396484, -1678.543213, 33.403122 Yacht
+
+if Distance_3D(288.838989, 924.687805, 14.865940, e) < 30 then return 1 end --Wrench Garage
+if Distance_3D(317.750488, 1105.583008, 15.145598, e) < 30 then return 1 end --Sitara Pawnshop
+if Distance_3D(277.620056, -1982.930176, 48.536884, e) < 120 then return 1 end --Alcatraz
+if Distance_3D(3141.168945, -1847.478760, 23.889738, e) < 120 then return 1 end --Barge
+if Distance_3D(1321.396484, -1678.543213, 33.403122, e) < 1 then return 1 end --Yacht
+return 0
+end
+
+IsEntityNearHackerspace = function(e)
+--  808.095581, 926.900146, 26.871286 SF Hackerspace
+--  -262.377136, 3275.275391, 22.041864 SV Hackerspace
+--  -2645.632324, -452.452393, 20.329285 Oak Hackerspace
+--  1361.582764, -2669.315430, 14.194976 Marin Hackerspace
+
+if Distance_3D(808.095581, 926.900146, 26.871286, e) < 60 then return 1 end --SF Hackerspace
+if Distance_3D(-262.377136, 3275.275391, 22.041864, e) < 60 then return 1 end --SV Hackerspace
+if Distance_3D(-2645.632324, -452.452393, 20.329285, e) < 60 then return 1 end --OAK Hackerspace
+if Distance_3D(1361.582764, -2669.315430, 14.194976, e) < 60 then return 1 end --MAR Hackerspace
+
+
+return 0
+end
+
+IsPlayerNearHideoutPrinter = function()
+
+if Distance_3D(277.688477, 922.768860, 14.820158) < 5 then return 1 end --Wrench
+if Distance_3D(1125.881470, -2595.412842, 21.837479) < 5 then return 1 end --Marcus
+if Distance_3D(-2754.628906, 255.327240, 21.479603) < 5 then return 1 end --Horatio
+if Distance_3D(287.283020, 289.884888, 233.919479) < 5 then return 1 end --Dusan
+if Distance_3D(-4.253994, 1394.328125, 4.874530) < 5 then return 1 end --Rodentia
+
+--Pawnshops
+
+if Distance_3D(1053.917114, 86.381073, 39.317062) < 5 then return 1 end --Pawn 1
+if Distance_3D(317.414520, 1105.039307, 15.142565) < 5 then return 1 end --Pawn 2
+if Distance_3D(-2145.429199, -1358.017456, 17.202364) < 5 then return 1 end --Pawn 3
+if Distance_3D(507.656189, 574.219421, 16.743164) < 5 then return 1 end --Pawn 4
+if Distance_3D(1166.191895, -574.380249, 19.602365) < 5 then return 1 end --Pawn 5
+if Distance_3D(-2287.838867, 331.846710, 15.165366) < 5 then return 1 end --Pawn 6
+if Distance_3D(211.699829, 2769.011719, 19.851667) < 5 then return 1 end --Pawn 7
+
+--Local 3D Printer (Weapon On Demand)
+if Distance_3D(Globals.FREEROAM.LocalPrinterX, Globals.FREEROAM.LocalPrinterY, Globals.FREEROAM.LocalPrinterZ) < 5 then return 1 end
+
+
+return 0
+end
+
+
+	--Done this way to fix lua bug
+	HackTheHackerEvents = {}
+    table.insert(HackTheHackerEvents, {21.499701, -179.171021, 14.992200})
+    table.insert(HackTheHackerEvents, {-267.167999, -13.338800, 14.683901})
+    table.insert(HackTheHackerEvents, {8.795030, -449.701019, 15.592400})
+    table.insert(HackTheHackerEvents, {-93.503502, -122.854004, 15.117301})
+    table.insert(HackTheHackerEvents, {-221.210999, 163.567993, 16.595299})
+    table.insert(HackTheHackerEvents, {-58.363400, -315.951996, 15.493100})
+    table.insert(HackTheHackerEvents, {1700.000000, 829.229004, 47.087502})
+    table.insert(HackTheHackerEvents, {321.494995, -788.658936, 16.009401})
+    table.insert(HackTheHackerEvents, {1818.930054, 847.295044, 46.435402})
+    table.insert(HackTheHackerEvents, {401.125000, -835.980042, 15.142700})
+    table.insert(HackTheHackerEvents, {205.871017, -290.886963, 16.801699})
+    table.insert(HackTheHackerEvents, {799.911011, 572.197998, 26.092100})
+    table.insert(HackTheHackerEvents, {477.806976, -878.428040, 15.430599})
+    table.insert(HackTheHackerEvents, {313.756012, -536.999023, 15.611601})
+    table.insert(HackTheHackerEvents, {231.817993, -689.439026, 14.892000})
+    table.insert(HackTheHackerEvents, {139.561005, -621.285034, 14.983700})
+    table.insert(HackTheHackerEvents, {364.434998, -641.014038, 16.819601})
+    table.insert(HackTheHackerEvents, {1897.560059, 821.964050, 39.336197})
+    table.insert(HackTheHackerEvents, {595.924072, -315.946014, 40.217800})
+    table.insert(HackTheHackerEvents, {1670.099976, 817.064026, 46.886200})
+    table.insert(HackTheHackerEvents, {1441.850098, 826.405029, 46.172596})
+    table.insert(HackTheHackerEvents, {1581.489990, 738.455017, 39.757900})
+    table.insert(HackTheHackerEvents, {-21.810299, -369.745026, 15.166901})
+    table.insert(HackTheHackerEvents, {232.421997, -512.972046, 13.168201})
+    table.insert(HackTheHackerEvents, {494.203003, -773.351990, 15.845600})
+    table.insert(HackTheHackerEvents, {-8.307840, -433.447998, 15.029600})
+    table.insert(HackTheHackerEvents, {461.697998, -401.947998, 47.757401})
+    table.insert(HackTheHackerEvents, {-69.011398, -298.850983, 15.513801})
+    table.insert(HackTheHackerEvents, {1889.979980, 790.906006, 37.083702})
+    table.insert(HackTheHackerEvents, {1713.530029, 740.598022, 43.197498})
+    table.insert(HackTheHackerEvents, {547.169983, -542.195984, 56.756100})
+    table.insert(HackTheHackerEvents, {59.067703, -489.282990, 15.049600})
+    table.insert(HackTheHackerEvents, {1879.810059, 846.787048, 39.794304})
+    table.insert(HackTheHackerEvents, {530.625977, -298.475006, 32.184601})
+    table.insert(HackTheHackerEvents, {1723.890015, 710.908020, 42.911198})
+    table.insert(HackTheHackerEvents, {1794.910034, 914.017029, 50.860802})
+    table.insert(HackTheHackerEvents, {-148.437988, -155.731995, 15.169301})
+    table.insert(HackTheHackerEvents, {1778.900024, 780.870972, 44.049702})
+    table.insert(HackTheHackerEvents, {-2220.160156, -525.085999, 16.145700})
+    table.insert(HackTheHackerEvents, {1893.589966, 927.156982, 44.346302})
+    table.insert(HackTheHackerEvents, {1748.869995, 748.981018, 43.067802})
+    table.insert(HackTheHackerEvents, {559.572021, -386.192017, 49.067703})
+    table.insert(HackTheHackerEvents, {1721.010010, 831.330994, 46.716801})
+    table.insert(HackTheHackerEvents, {1449.160034, 783.122986, 42.000000})
+    table.insert(HackTheHackerEvents, {-667.255005, 3337.050049, 25.144201})
+    table.insert(HackTheHackerEvents, {-164.951996, 1238.310059, 14.672200})
+    table.insert(HackTheHackerEvents, {632.848938, 957.615967, 22.625000})
+    table.insert(HackTheHackerEvents, {108.592995, 2679.790039, 18.543201})
+    table.insert(HackTheHackerEvents, {534.800964, -139.751999, 18.382799})
+    table.insert(HackTheHackerEvents, {495.677002, 246.914993, 15.236799})
+    table.insert(HackTheHackerEvents, {-95.818207, 3145.630127, 15.038400})
+    table.insert(HackTheHackerEvents, {1008.630005, 851.380981, 39.511398})
+    table.insert(HackTheHackerEvents, {-1838.369995, -2225.409912, 15.912000})
+    table.insert(HackTheHackerEvents, {973.424072, -2912.239990, 24.009300})
+    table.insert(HackTheHackerEvents, {-2171.130127, -779.349976, 8.695021})
+    table.insert(HackTheHackerEvents, {1434.630005, -305.791016, 42.002197})
+    table.insert(HackTheHackerEvents, {2179.190186, -156.018997, 66.061996})
+    table.insert(HackTheHackerEvents, {1848.209961, -417.884979, 23.726603})
+    table.insert(HackTheHackerEvents, {987.824036, 352.634003, 28.625000})
+    table.insert(HackTheHackerEvents, {242.615005, 630.582031, 20.945200})
+    table.insert(HackTheHackerEvents, {-29.157299, 1017.960022, 14.839700})
+    table.insert(HackTheHackerEvents, {-2465.850098, 28.672602, 21.899200})
+    table.insert(HackTheHackerEvents, {-2494.380127, 847.010010, 16.017300})
+    table.insert(HackTheHackerEvents, {1364.989990, 592.768005, 29.934099})
+    table.insert(HackTheHackerEvents, {810.720032, -539.401001, 40.086304})
+
+	--Done this way to fix lua bug
+	VirusEvents = {}
+    table.insert(VirusEvents, {1041.540039, 2143.610107, 169.968994})
+    table.insert(VirusEvents, {2150.060059, 988.372009, 24.238701})
+    table.insert(VirusEvents, {858.776001, -453.031006, 36.395802})
+    table.insert(VirusEvents, {-632.387024, 3149.840088, 20.014700})
+    table.insert(VirusEvents, {861.857971, 2588.439941, 70.264389})
+    table.insert(VirusEvents, {831.417053, -3008.979980, 35.396301})
+    table.insert(VirusEvents, {1342.930054, 1896.199951, 147.065994})
+    table.insert(VirusEvents, {68.640701, 347.218018, 23.514601})
+    table.insert(VirusEvents, {83.104500, 3106.479980, 19.258799})
+    table.insert(VirusEvents, {587.221008, -416.292023, 49.475803})
+    table.insert(VirusEvents, {77.233391, 2636.860107, 17.421900})
+    table.insert(VirusEvents, {121.304001, -188.989990, 14.992200})
+    table.insert(VirusEvents, {42.967304, 1413.060059, 14.703500})
+    table.insert(VirusEvents, {-2017.209961, -1360.130005, 15.760800})
+    table.insert(VirusEvents, {1372.520020, 924.783020, 55.228600})
+    table.insert(VirusEvents, {-32.818596, -573.958984, 15.006200})
+    table.insert(VirusEvents, {65.943100, 276.718018, 15.721400})
+    table.insert(VirusEvents, {1864.880005, 152.817993, 44.462803})
+    table.insert(VirusEvents, {1622.119995, 410.046021, 31.198099})
+    table.insert(VirusEvents, {1507.440063, 1369.930054, 153.561996})
+    table.insert(VirusEvents, {-1796.520020, -543.156982, 19.846401})
+    table.insert(VirusEvents, {-2688.360107, 254.533005, 21.440800})
+    table.insert(VirusEvents, {1128.119995, -676.464050, 20.599401})
+    table.insert(VirusEvents, {716.660950, 634.770996, 22.304699})
+    table.insert(VirusEvents, {-2454.070068, 294.907990, 20.133602})
+    table.insert(VirusEvents, {-2631.090088, -39.629196, 31.502001})
+    table.insert(VirusEvents, {1051.599976, -2720.550049, 23.971798})
+    table.insert(VirusEvents, {449.379974, -671.815979, 14.965700})
+    table.insert(VirusEvents, {-322.524994, 319.014008, 13.770100})
+    table.insert(VirusEvents, {1536.840088, -609.580994, 21.116001})
+    table.insert(VirusEvents, {607.107971, -3103.350098, 17.283602})
+    table.insert(VirusEvents, {-1980.219971, -1033.229980, 14.994900})
+    table.insert(VirusEvents, {-2239.260010, -34.373898, 15.168501})
+    table.insert(VirusEvents, {-2649.719971, -670.802979, 20.058699})
+    table.insert(VirusEvents, {300.140015, 847.234070, 14.695301})
+    table.insert(VirusEvents, {1307.469971, 1786.099976, 139.293991})
+    table.insert(VirusEvents, {-2668.929932, 625.677979, 17.191500})
+    table.insert(VirusEvents, {1843.510010, -2936.650146, 74.164093})
+    table.insert(VirusEvents, {-2552.870117, 1294.520020, 18.835899})
+    table.insert(VirusEvents, {1222.310059, 94.317009, 38.298401})
+    table.insert(VirusEvents, {277.608002, 2641.040039, 20.640602})
+    table.insert(VirusEvents, {960.194031, -300.032013, 27.750000})
+    table.insert(VirusEvents, {-1876.890015, -1653.300049, 15.804700})
+    table.insert(VirusEvents, {378.600006, -2967.020020, 14.241000})
+    table.insert(VirusEvents, {460.816010, 1199.679932, 18.796902})
+    table.insert(VirusEvents, {1242.550049, -2808.469971, 61.775902})
+
+
+IsEntityNearHackTheHackerEvent = function(e, dist)
+    for _, ev in ipairs(HackTheHackerEvents) do
+        if Distance_3D(ev[1], ev[2], ev[3], e) < dist then
+            return 1
+        end
+    end
+    return 0
+end
+
+IsEntityNearTheVirusEvent = function(e, dist)
+    for _, ev in ipairs(VirusEvents) do
+        if Distance_3D(ev[1], ev[2], ev[3], e) < dist then
+            return 1
+        end
+    end
+    return 0
+end
+
+GetReputationState = function(returnType)
+	RepValue = GetItemCount(GetLocalPlayerEntityId(), "Items.12381395094839334792") or 600
+	if RepValue < 200 then --Negative 2
+		if returnType == "ID" then
+		Rep = 0
+		elseif returnType == "STRING" then
+		Rep = "VeryBad"
+		end
+	elseif RepValue >= 200 and RepValue < 525 then --Negative 1
+		if returnType == "ID" then
+		Rep = 1
+		elseif returnType == "STRING" then
+		Rep = "Bad"
+		end
+	elseif RepValue >= 525 and RepValue < 675 then --Neutral
+		if returnType == "ID" then
+		Rep = 2
+		elseif returnType == "STRING" then
+		Rep = "Neutral"
+		end
+	elseif RepValue >= 675 and RepValue < 1000 then --Positive 1
+		if returnType == "ID" then
+		Rep = 3
+		elseif returnType == "STRING" then
+		Rep = "Good"
+		end
+	elseif RepValue > 1000 then --Positive 2
+		if returnType == "ID" then
+		Rep = 4
+		elseif returnType == "STRING" then
+		Rep = "VeryGood"
+		end
+	end
+	if returnType == "VALUE" then
+	return RepValue
+	else
+	return Rep
+	end
+end
+
+AddReputationPoints = function(Points, Text)
+	RepValue = GetItemCount(GetLocalPlayerEntityId(), "Items.12381395094839334792") or 600
+	CurrentRepLevel = GetReputationState("STRING")
+	TempAddValue = RepValue + Points
+	TempAddValue = math.max(0, math.min(1200, tonumber(TempAddValue) or 600)) --Silver's idea, cap between 0 or 1200
+	SetItem("Items.12381395094839334792", TempAddValue)
+
+	NewRepLevel = GetReputationState("STRING")
+	if CurrentRepLevel == NewRepLevel then
+		if Points < 0 then --Negative Value
+		ScriptHook.ShowNotification(Text.." : "..FormatValue(Points).." <img src='ui\\reputation\\rep_neg.png' vspace='3' hspace='-1' width='22' height='22' />", 1)
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Sounds/ReputationNegative.lua") --HACK
+		ReputationIncidentFunc() --Show reputation bar when you get 10 incidents
+		elseif Points == 0 then --Neutral Value
+		DisplayReputationBar("REPUTATION: "..ReputationToString())
+		--Display Current Rep Here
+		elseif Points > 0 then --Positive Value
+		ScriptHook.ShowNotification(Text.." : +"..FormatValue(Points).." <img src='ui\\reputation\\rep_pos.png' vspace='3' hspace='-1' width='22' height='22' />", 1)
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Sounds/ReputationPositive.lua") --HACK
+		ReputationIncidentFunc() --Show reputation bar when you get 10 incidents
+		end
+	else
+		if Points < 0 then --Negative Value
+			if Points == 50 or Points == 100 then --Special case for missions, if it's -50 or -100 points then also display the incident notification
+			ScriptHook.ShowNotification(Text.." : "..FormatValue(Points).." <img src='ui\\reputation\\rep_neg.png' vspace='3' hspace='-1' width='22' height='22' />", 1)
+			end
+		DisplayReputationBar("RANK DECREASED: "..ReputationToString())
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Sounds/ReputationRankDown.lua") --HACK
+		Globals.FREEROAM.Reputation_Incidents = 0 --Reset incident count to 0
+		elseif Points > 0 then --Positive Value
+			if Points == 50 or Points == 100 then --Special case for missions, if it's 50 or 100 points then also display the incident notification
+			ScriptHook.ShowNotification(Text.." : "..FormatValue(Points).." <img src='ui\\reputation\\rep_pos.png' vspace='3' hspace='-1' width='22' height='22' />", 1)
+			end
+		DisplayReputationBar("RANK INCREASED: "..ReputationToString())
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Sounds/ReputationRankUp.lua") --HACK
+		Globals.FREEROAM.Reputation_Incidents = 0 --Reset incident count to 0
+		end
+	end
+end
+
+ReputationToString = function() --This is kinda temporary
+	if GetReputationState("STRING") == "VeryBad" then
+	return "<font color='#935ED4'>Public Enemy</font>"
+	elseif GetReputationState("STRING") == "Bad" then
+	return "<font color='#935ED4'>Disruptor</font>"
+	elseif GetReputationState("STRING") == "Neutral" then
+	return "<font color='#808080'>Incognito</font>"
+	elseif GetReputationState("STRING") == "Good" then
+	return "<font color='#5AA041'>Peacekeeper</font>"
+	elseif GetReputationState("STRING") == "VeryGood" then
+	return "<font color='#5AA041'>Sentinel</font>"
+	end
+	return ""
+end
+
+ReputationBarFunc = function()
+	RepValue = GetItemCount(GetLocalPlayerEntityId(), "Items.12381395094839334792") or 600
+	RepBaseValue = math.floor(RepValue / 6)
+
+	--Adding these just incase the value ends up being lower or higher, which would be impossible for the bar to display
+	if RepValue >= 1200 then
+	return "200"
+	elseif RepValue <= 0 then
+	return "0"
+	end
+
+	return FormatValue(RepBaseValue)
+end
+
+DisplayReputationBar = function(InitialText)
+	CurrentBarSprite = ReputationBarFunc()
+	ScriptHook.ShowNotification(InitialText.."\n<img hspace='112' vspace='-10' align='center' src='ui\\reputation\\frames\\"..CurrentBarSprite..".png'/>", 1)
+end
+
+ReputationIncidentFunc = function()
+	if Globals.FREEROAM.Reputation_Incidents < 10 then
+	Globals.FREEROAM.Reputation_Incidents = Globals.FREEROAM.Reputation_Incidents + 1
+	else
+	Globals.FREEROAM.Reputation_Incidents = 0
+	DisplayReputationBar("REPUTATION: "..ReputationToString())
+	end
+end
+
+FormatValue = function(value)
+	return string.format("%d", math.floor(value))
+end
+
+IsGoodReputation = function()
+	if Globals.FREEROAM.Reputation_Enabled == 1 then
+		if GetReputationState("STRING") == "Good" or GetReputationState("STRING") == "VeryGood" then
+		return 1
+		else
+		return 0
+		end
+	end
+return 1
+end
+
+VigilanteCivilianCheck = function(pawn)
+
+	if EntityHasTag(pawn, "TagCategories.9223372045002306174", "Tags.9223372045955453297") ~= 0 then --Tezcas
+	return 1
+	end
+
+	if EntityHasTag(pawn, "TagCategories.9223372045002306174", "Tags.9223372045955453386") ~= 0 then --Worker City
+	return 1
+	end
+
+	if EntityHasTag(pawn, "TagCategories.9223372045002306174", "Tags.9223372045651622780") ~= 0 then --Worker Cleaner
+	return 1
+	end
+
+	if EntityHasTag(pawn, "TagCategories.9223372045002306174", "Tags.9223372044507346958") ~= 0 then --Worker Construction
+	return 1
+	end
+
+	if EntityHasTag(pawn, "TagCategories.9223372045002306174", "Tags.9223372045955452486") ~= 0 then --Worker Garbage
+	return 1
+	end
+
+	if EntityHasTag(pawn, "TagCategories.9223372045002306174", "Tags.9223372045955452487") ~= 0 then --Worker Gardener
+	return 1
+	end
+
+	if EntityHasTag(pawn, "TagCategories.9223372045002306174", "Tags.9223372045955452485") ~= 0 then --Worker Welder
+	return 1
+	end
+
+
+	if EntityHasTag(pawn, "TagCategories.9223372045002306174", "Tags.9223372047924226950") ~= 0 then --Farmer
+	return 1
+	end
+
+	if EntityHasTag(pawn, "TagCategories.9223372045002306174", "Tags.9223372053624258343") ~= 0 then --Technician
+	return 1
+	end
+
+	if EntityHasTag(pawn, "TagCategories.9223372045002306174", "Tags.9223372044507346932") ~= 0 then --High Income
+	return 1
+	end
+
+	if EntityHasTag(pawn, "TagCategories.9223372045002306174", "Tags.9223372044507346945") ~= 0 then --Prostitute
+	return 1
+	end
+
+	if EntityHasTag(pawn, "TagCategories.9223372044507356586", "Tags.9223372044507356582") ~= 0 then --Musician
+	return 1
+	end
+
+	return 0
+
+end
+
+PerkCheck = function(PerkToFind, Global, PerkToAdd, MPCheck)
+  MPCheck = MPCheck or 0
+  if Global == 0 then --The user has disabled this perk in config file so remove PerkToAdd no matter what
+  RemovePerkWithDbObjFromPlayer(PerkToAdd)
+  elseif Global == 1 then --The user has this perk enabled, we check if PerkToFind is bought and then add PerkToAdd
+	  if GetPlayerHasPerkWithDbObj(PerkToFind) == 1 then
+		  if (GetNumberOfPlayers() > 1 or IsInvasionVictim() == 1) and MPCheck == 1 then
+		  RemovePerkWithDbObjFromPlayer(PerkToAdd)
+		  else
+		  AddPerkWithDbObjToPlayer(PerkToAdd)
+		  end
+	  else
+	  RemovePerkWithDbObjFromPlayer(PerkToAdd)
+	  end
+  elseif Global == 2 then --The user has this perk enabled, but we do PerkToAdd even if it's not bought
+	  if (GetNumberOfPlayers() > 1 or IsInvasionVictim() == 1) and MPCheck == 1 then
+	  RemovePerkWithDbObjFromPlayer(PerkToAdd)
+	  else
+	  AddPerkWithDbObjToPlayer(PerkToAdd) --Add AR Clip Size
+	  end
+  end
+end
+
+SquadForceVanishAll = function()
+    target = GetLocalPlayerEntityId()
+	SquadForceVanish(1, target)
+	SquadForceVanish(2, target)
+	SquadForceVanish(3, target)
+	SquadForceVanish(4, target)
+	SquadForceVanish(5, target)
+	SquadForceVanish(8, target)
+	SquadForceVanish(9, target)
+	SquadForceVanish(11, target)
+	SquadForceVanish(12, target)
+	SquadForceVanish(13, target)
+	SquadForceVanish(14, target)
+	SquadForceVanish(17, target)
+end
+
+FelonyForceVanishAll = function()
+    target = GetLocalPlayerEntityId()
+	FelonyEndChaseOrSearch(target, 0, 1)
+	FelonyEndChaseOrSearch(target, 1, 1)
+	FelonyEndChaseOrSearch(target, 3, 1)
+	FelonyEndChaseOrSearch(target, 6, 1)
+	FelonyEndChaseOrSearch(target, 9, 1)
+	FelonyEndChaseOrSearch(target, 10, 1)
+	FelonyEndChaseOrSearch(target, 11, 1)
+	FelonyEndChaseOrSearch(target, 12, 1)
+	FelonyEndChaseOrSearch(target, 15, 1)
+end
+
+IsMissionRunning = function(a) --Checks if mission is being played, but not in activation phase
+	if IsMissionTracked(a) == 1 and Globals.FREEROAM.InMission == 1 then --When it's tracked it returns 1, but need to check if player is inside a mission so check for WD2E global
+	return 1
+	end
+	return 0
+end
+
+CollectibleDisplay = function(a, b, c, d)
+    --A = Collectible Name 
+	--B = Icon
+	--C = Current Count
+	--D = Total Count
+    b2 = "ui\\reputation\\progression\\"..b..".png"
+	if isScripthookInstalled() == 1 then
+	ScriptHook.ShowNotification(string.upper(a).."\n<img src='"..string.lower(b2).."' vspace='-3' hspace='0' width='36' height='36' /> <font size='25'>"..FormatValue(c).." / "..d.."</font>", 1)
+	end
+end
+
+GetCash = function()
+	return tonumber(GetLocalPlayerCurrency(0)) or 0
+end
+
+GetFollowers = function()
+	return tonumber(GetLocalPlayerCurrency(3)) or 0
+end
+
+CompletedOneMotocrossRace = function()
+	if IsMissionPlayed("MissionList.9223372056421447013") == 1 or 
+	IsMissionPlayed("MissionList.9223372047547841979") == 1 or 
+	IsMissionPlayed("MissionList.9223372047861992685") == 1 or 
+	IsMissionPlayed("MissionList.9223372048761387720") == 1 or 
+	IsMissionPlayed("MissionList.9223372052943235242") == 1 or 
+	IsMissionPlayed("MissionList.9223372055060909194") == 1 or 
+	IsMissionPlayed("MissionList.9223372056570673627") == 1 then
+	return 1
+	end
+	return 0
+end
+
+CompletedOneDroneRace = function()
+	if IsMissionPlayed("MissionList.9223372050202684812") == 1 or 
+	IsMissionPlayed("MissionList.9223372049685035364") == 1 or 
+	IsMissionPlayed("MissionList.9223372050129916899") == 1 or 
+	IsMissionPlayed("MissionList.9223372050267471870") == 1 or 
+	IsMissionPlayed("MissionList.9223372055914378830") == 1 or 
+	IsMissionPlayed("MissionList.9223372055914378831") == 1 or 
+	IsMissionPlayed("MissionList.9223372055914378832") == 1 or
+	IsMissionPlayed("MissionList.9223372055914378833") == 1 or 
+	IsMissionPlayed("MissionList.9223372057216458045") == 1 or 
+	IsMissionPlayed("MissionList.9223372057216458046") == 1 or 
+	IsMissionPlayed("MissionList.9223372057216458047") == 1 or 
+	IsMissionPlayed("MissionList.9223372057358568405") == 1 then
+	return 1
+	end
+	return 0
+end
+
+CompletedOneEKartRace = function()
+	if IsMissionPlayed("MissionList.9223372045954233076") == 1 or 
+	IsMissionPlayed("MissionList.9223372046851605821") == 1 or 
+	IsMissionPlayed("MissionList.9223372046851679662") == 1 or 
+	IsMissionPlayed("MissionList.9223372046851679663") == 1 or 
+	IsMissionPlayed("MissionList.9223372046851679664") == 1 or 
+	IsMissionPlayed("MissionList.9223372057338091855") == 1 then
+	return 1
+	end
+	return 0
+end
+
+CompletedOneBoatRace = function()
+	if IsMissionPlayed("MissionList.9223372050202684811") == 1 or 
+	IsMissionPlayed("MissionList.9223372046000027053") == 1 or 
+	IsMissionPlayed("MissionList.9223372046049495698") == 1 or 
+	IsMissionPlayed("MissionList.9223372046049517871") == 1 or 
+	IsMissionPlayed("MissionList.9223372046049540179") == 1 or 
+	IsMissionPlayed("MissionList.9223372048508080531") == 1 or 
+	IsMissionPlayed("MissionList.9223372056678001668") == 1 then
+	return 1
+	end
+	return 0
+end
+
+CompletedOneTimeTrialRace = function()
+	if IsMissionPlayed("MissionList.9223372075587791249") == 1 or 
+	IsMissionPlayed("MissionList.9223372080042221468") == 1 or 
+	IsMissionPlayed("MissionList.9223372080042221469") == 1 or 
+	IsMissionPlayed("MissionList.9223372080042221470") == 1 or 
+	IsMissionPlayed("MissionList.9223372080173434213") == 1 or 
+	IsMissionPlayed("MissionList.9223372080286619249") == 1 then
+	return 1
+	end
+	return 0
+end
+
+GiveAccessID = function(a, lock)
+    local Player = GetLocalPlayerEntityId()
+	if not lock then lock = false end
+	if HasAccessId(Player, "AccessId."..a) ~= 1 then
+	ExecuteReward_V2(Player, "Items."..a, 0)
+	end
+	
+	if lock == true then
+	print("Giving Blocked AccessID: AccessId."..a)
+	BlockAccessId(Player, "AccessId."..a)
+	else
+	print("Giving AccessID: AccessId."..a)
+	UnblockAccessId(Player, "AccessId."..a)
+	end
+end
+
+SetAccessIDBlocked = function(a, lock, noprint)
+	local Player = GetLocalPlayerEntityId()
+	local Access = "AccessId."..a
+	if noprint then noprint = false end
+	if lock == true then
+		if HasAccessId(Player, Access) == 1 then
+		BlockAccessId(Player, Access)
+			if noprint == false then
+			print("Blocking AccessID: "..Access)
+			end
+		end
+	else
+		if HasAccessId(Player, Access) == 0 then
+		UnblockAccessId(Player, Access)
+			if noprint == false then
+			print("Unblocking  AccessID: "..Access)
+			end
+		end
+	end
+end
+
+IsAprilFools = function()
+	return Globals.FREEROAM.isAprilFools or 0
+end
+
+StolenSpecialVehicle = function(e)
+    local locations = {
+	    -- TOTAL MOTORS BAYVIEW RISE
+        {385.370667, 1328.824951, 21.540401},
+        {380.481720, 1333.820679, 21.695683},
+        {377.484528, 1338.820923, 20.148424},
+    }
+
+    for _, v in ipairs(locations) do
+        if Distance_3D(v[1], v[2], v[3], e) < 5 then
+            return 1
+        end
+    end
+
+    return 0
+end
+
+IsAngleInRange = function(playerAngle, targetAngle, tolerance)
+	local diff = math.abs((playerAngle - targetAngle + 180) % 360 - 180)
+	return diff <= tolerance
+end
+
+IsPaintShopLocation = function(e)
+    local locations = {
+	    -- Prescott
+        {-1950.394043, -1308.874756, 15.485749, 293.609619},
+        {-1947.316650, -1315.966919, 15.485633, 293.754028},
+    }
+
+    for _, v in ipairs(locations) do
+        if Distance_3D(v[1], v[2], v[3], e) < 3 then
+		local playerAngle = GetEntityAngle(GetLocalPlayerEntityId(), 2)
+            if IsAngleInRange(playerAngle, v[4], 20) then
+                return 1
+            end
+        end
+    end
+
+    return 0
+end
+
+DoNoclipCheck = function()
+if isScripthookInstalled() == 1 then
+	if ScriptHook.HasLocalPlayerNoclip() == true then
+	return 1
+	else
+	return 0
+	end
+end
+return 0
+end
+
+PlaySoundWrapper = function(SoundID)
+  Globals.FREEROAM.SoundPlayer = SoundID
+  --CDominoManager_GetInstance():RemoveDominoEntity(PLAYWRAPPER)
+  PLAYWRAPPER = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/_zz_wrapper/PlaySound.lua")
+end
+
+ActivateCLOWrapper = function(CLO)
+  Globals.FREEROAM.CLOEntity = CLO
+  CLOWRAPPER = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/_zz_wrapper/CLO.lua")
+end
+
+--Deprecated Functions below
+
+PlayerSessionCheck = function(ItemID, Count)
+	if GetNumberOfPlayers() == 1 then --SP
+		self.Player1 = GetPawnIdFromPlayerId(GetPlayerIdFromPlayerIndex(0))
+		if GetItemCount(self.Player1, ItemID) == Count then
+		return 1
+		else
+		return 0
+		end
+	elseif GetNumberOfPlayers() == 2 then --2 Player session
+		self.Player1 = GetPawnIdFromPlayerId(GetPlayerIdFromPlayerIndex(0))
+		self.Player2 = GetPawnIdFromPlayerId(GetPlayerIdFromPlayerIndex(1))
+		if GetItemCount(self.Player1, ItemID) == Count and GetItemCount(self.Player2, ItemID) == Count then
+		return 1
+		else
+		return 0
+		end
+	elseif GetNumberOfPlayers() == 3 then --3 Player session
+		self.Player1 = GetPawnIdFromPlayerId(GetPlayerIdFromPlayerIndex(0))
+		self.Player2 = GetPawnIdFromPlayerId(GetPlayerIdFromPlayerIndex(1))
+		self.Player3 = GetPawnIdFromPlayerId(GetPlayerIdFromPlayerIndex(2))
+		if GetItemCount(self.Player1, ItemID) == Count and GetItemCount(self.Player2, ItemID) == Count and GetItemCount(self.Player3, ItemID) == Count then
+		return 1
+		else
+		return 0
+		end
+	elseif GetNumberOfPlayers() == 4 then --4 Player session
+		self.Player1 = GetPawnIdFromPlayerId(GetPlayerIdFromPlayerIndex(0))
+		self.Player2 = GetPawnIdFromPlayerId(GetPlayerIdFromPlayerIndex(1))
+		self.Player3 = GetPawnIdFromPlayerId(GetPlayerIdFromPlayerIndex(2))
+		self.Player4 = GetPawnIdFromPlayerId(GetPlayerIdFromPlayerIndex(3))
+		if GetItemCount(self.Player1, ItemID) == Count and GetItemCount(self.Player2, ItemID) == Count and GetItemCount(self.Player3, ItemID) == Count and GetItemCount(self.Player4, ItemID) == Count then
+		return 1
+		else
+		return 0
+		end
+	end
+end
+
+PlayerInteriorCheck = function()
+	if GetNumberOfPlayers() == 1 then --SP
+		if Globals.FREEROAM.SPSession_EnableInteriors == 1 then --Player is in Singleplayer and has interior token
+		return 1
+		else
+		return 0
+		end
+	elseif GetNumberOfPlayers() > 1 then --MP
+		if Globals.FREEROAM.SPSession_EnableInteriors == 1 and Globals.FREEROAM.MPSession_EnableInteriors == 1 then --Player is in MP, check if every single player in session has both interior options enabled
+		return 1
+		else
+		return 0
+		end	
+	end
+end
+
+export = MultipleOR
+
+MultipleOR = nil<?xml version="1.0" encoding="ISO-8859-1"?>
+
+<Root>
+  <!-- The Type must be the first tag of the file ! -->
+  <Type mode="Game"/>
+
+  <Import file="engine\ActionMaps\InputActionMapCommon.xml"/>
+
+  <ActionMap name="showconsole" >
+    <Import actionmap="common_showconsole"/>
+  </ActionMap>
+
+  <ActionMap name="system" resendOnChange="0" >
+    <Import actionmap="common_system"/>
+
+    <Binding input="kb:." action="release" signal="cheat_ToggleRadar" />
+    <Binding input="kb:s" action="press" signal="player_respawn_export"/>
+	
+        <Binding signal="photo_mode_enable">
+            <!--<Input input="kb:lalt" action="hold"/>-->
+            <Input input="cs:map_open" action="hold"/>
+        </Binding>
+
+        <!--UNDERWATER SWIM ADD-ON: dive key-->
+        <Binding input="kb:b" action="press" signal="uw_toggle" additive="1"/>
+        <Binding input="pad:right_thumb_push" action="hold" signal="uw_toggle" additive="1"/>
+	
+  </ActionMap>
+  
+  <!-- ******************************************************************************** -->
+  <!-- UNDERWATER SWIM ADD-ON: key layer pushed while diving                            -->
+  <!-- Change the kb:/pad: names below to rebind.                                       -->
+  <ActionMap name="underwater_swim" isLayer="1">
+        <PcAnalog name="move_xy" device="cs">
+            <Input input="nav_up"    axis="1" invert="1"/>
+            <Input input="nav_down"  axis="1"/>
+            <Input input="nav_right" axis="0" invert="1"/>
+            <Input input="nav_left"  axis="0"/>
+        </PcAnalog>
+	  <!--Block vanilla movement, camera, jump and crouch while diving-->
+	  <Binding input="cs:move_xy" action="update" signal="" consume="1"/>
+	  <Binding input="mouse:move" action="update" signal="" consume="1"/>
+	  <Binding input="pad:left_thumb" action="update" signal="" consume="1"/>
+	  <Binding input="pad:right_thumb" action="update" signal="" consume="1"/>
+	  <Binding input="kb:space" action="press" signal="" consume="1"/>
+	  <Binding input="kb:space" action="click" signal="" consume="1"/>
+	  <Binding input="kb:space" action="hold" signal="" consume="1"/>
+	  <Binding input="kb:c" action="press" signal="" consume="1"/>
+	  <Binding input="kb:c" action="click" signal="" consume="1"/>
+	  <Binding input="kb:c" action="hold" signal="" consume="1"/>
+
+	  <!--Keyboard + mouse-->
+	  <Binding input="kb:b" action="press" signal="uw_exit" additive="1"/>
+	  <Binding input="mouse:move" action="update" signal="uw_mouse_move" additive="1"/>
+	  <Binding input="kb:w" action="update" signal="uw_forward" additive="1"/>
+	  <Binding input="kb:s" action="update" signal="uw_backward" additive="1"/>
+	  <Binding input="kb:a" action="update" signal="uw_left" additive="1"/>
+	  <Binding input="kb:d" action="update" signal="uw_right" additive="1"/>
+	  <Binding input="kb:space" action="update" signal="uw_up" additive="1"/>
+	  <Binding input="kb:c" action="update" signal="uw_down" additive="1"/>
+	  <Binding input="kb:lctrl" action="update" signal="uw_down" additive="1"/>
+	  <Binding input="kb:lshift" action="press" signal="uw_fast_on" additive="1"/>
+	  <Binding input="kb:lshift" action="release" signal="uw_fast_off" additive="1"/>
+
+	  <!--Gamepad-->
+	  <Binding input="pad:right_thumb_push" action="hold" signal="uw_exit" additive="1"/>
+	  <Binding input="pad:left_thumb" action="update" signal="uw_pad_move" additive="1"/>
+	  <Binding input="pad:right_thumb" action="update" signal="uw_pad_look" additive="1"/>
+	  <Binding input="pad:right_shoulder" action="update" signal="uw_up" additive="1"/>
+	  <Binding input="pad:left_shoulder" action="update" signal="uw_down" additive="1"/>
+	  <Binding input="pad:left_thumb_push" action="press" signal="uw_fast_on" additive="1"/>
+	  <Binding input="pad:left_thumb_push" action="release" signal="uw_fast_off" additive="1"/>
+  </ActionMap>
+
+  <ActionMap name="photomodecamera" isLayer="1">
+		<Import actionmap="system"/>	
+		<!--<Import actionmap="common_pausemenu"/>	
+		<Import actionmap="common_system_nopausemenu"/>-->
+		
+		
+		<!--Disabling vanilla keybinds-->
+	  
+        <PcAnalog name="move_xy" device="cs">
+            <Input input="nav_up"    axis="1" invert="1"/>
+            <Input input="nav_down"  axis="1"/>
+            <Input input="nav_right" axis="0" invert="1"/>
+            <Input input="nav_left"  axis="0"/>
+        </PcAnalog>	  
+	  <Binding input="cs:move_xy" action="update" signal="" consume="1"/>
+	  <Binding input="mouse:move" action="update" signal="" consume="1"/>
+	  
+	  <Binding input="cs:smartphone_open" action="click"   signal="" consume="1" />
+	  <Binding input="cs:smartphone_open" action="release"   signal="" consume="1" />
+	  <Binding input="cs:smartphone_open" action="press"   signal="" consume="1" />
+	  <Binding input="cs:smartphone_open" action="hold"   signal="" consume="1" />
+	  <Binding input="cs:smartphone_open" action="update"   signal="" consume="1" />
+	  <NoResend input="cs:smartphone_open"/>
+	  
+	  <Binding input="cs:map_open" action="click"   signal="" consume="1"/>
+	  <Binding input="cs:map_open" action="release"   signal="" consume="1"/>
+	  <Binding input="cs:map_open" action="press"   signal="" consume="1"/>
+	  <Binding input="cs:map_open" action="hold"   signal="" consume="1"/>
+	  <Binding input="cs:map_open" action="update"   signal="" consume="1"/>
+	  <NoResend input="cs:map_open"/>
+	  
+	  <Binding input="cs:use_drone" action="click"   signal="" consume="1"/>
+	  <Binding input="cs:use_drone" action="release"   signal="" consume="1"/>
+	  <Binding input="cs:use_drone" action="press"   signal="" consume="1"/>
+	  <Binding input="cs:use_drone" action="hold"   signal="" consume="1"/>
+	  <Binding input="cs:use_drone" action="update"   signal="" consume="1"/>
+	  <NoResend input="cs:use_drone"/>
+	  
+	  <Binding input="cs:use_jumper" action="click"   signal="" consume="1"/>
+	  <Binding input="cs:use_jumper" action="release"   signal="" consume="1"/>
+	  <Binding input="cs:use_jumper" action="press"   signal="" consume="1"/>
+	  <Binding input="cs:use_jumper" action="hold"   signal="" consume="1"/>
+	  <Binding input="cs:use_jumper" action="update"   signal="" consume="1"/>
+	  <NoResend input="cs:use_jumper"/>
+	  
+	  <Binding input="cs:network_hack" action="click"   signal="" consume="1"/>
+	  <Binding input="cs:network_hack" action="release"   signal="" consume="1"/>
+	  <Binding input="cs:network_hack" action="press"   signal="" consume="1"/>
+	  <Binding input="cs:network_hack" action="hold"   signal="" consume="1"/>
+	  <Binding input="cs:network_hack" action="update"   signal="" consume="1"/>
+	  <NoResend input="cs:network_hack"/>
+	  
+	  <Binding input="cs:vehicle_lookback" action="click"   signal="" consume="1"/>
+	  <Binding input="cs:vehicle_lookback" action="release"   signal="" consume="1"/>
+	  <Binding input="cs:vehicle_lookback" action="press"   signal="" consume="1"/>
+	  <Binding input="cs:vehicle_lookback" action="hold"   signal="" consume="1"/>
+	  <Binding input="cs:vehicle_lookback" action="update"   signal="" consume="1"/>
+	  <NoResend input="cs:vehicle_lookback"/>
+	  
+	  <Binding input="mouse:wheel" action="update"   signal="" consume="1"/>
+	  <Binding input="kb:pgup" action="click"   signal="" consume="1"/>
+	  <Binding input="kb:pgdown" action="click"   signal="" consume="1"/>
+	  
+	  <!--Disable-->
+	  <Binding input="cs:map_open" action="hold"   signal="photo_mode_disable" additive="1"/>
+		
+		<!--Buttans-->
+		<Binding input="mouse:wheel" action="update" signal="mouse_wheel" additive="1"/>
+      <Binding input="mouse:move" action="update" signal="mouse_move" additive="1"/>
+      <Binding input="mouse:lb" action="press" signal="mouse_lb_press" additive="1"/>
+      <Binding input="mouse:lb" action="release" signal="mouse_lb_release" additive="1"/>
+      <Binding input="mouse:rb" action="press" signal="mouse_rb_press" additive="1"/>
+      <Binding input="mouse:rb" action="release" signal="mouse_rb_release" additive="1"/>
+	 
+	  <Binding input="cs:map_open" action="click"   signal="photomode_toggle_physics" additive="1"/>
+      <Binding input="cs:smartphone_open" action="click" signal="photomode_togglepause" additive="1"/>
+	  <Binding input="cs:smartphone_open" action="hold" signal="photomode_cherrypick" additive="1"/>
+	  <Binding input="cs:smartphone_open" action="release" signal="photomode_cherrypick_release" additive="1"/>
+      <!--<Binding input="mouse:mb" action="update" signal="photomode_faster_update" additive="1"/>
+      <Binding input="mouse:mb" action="release" signal="photomode_faster_release" additive="1"/>-->
+
+      <Binding input="kb:numpad3" action="update" signal="photomode_height_down" additive="1"/>
+      <Binding input="kb:numpad1" action="update" signal="photomode_height_up" additive="1"/>
+
+      <Binding input="kb:numpad8" action="update" signal="photomode_forwards" additive="1"/>
+      <Binding input="kb:numpad4" action="update" signal="photomode_left" additive="1"/>
+      <Binding input="kb:numpad2" action="update" signal="photomode_backwards" additive="1"/>
+      <Binding input="kb:numpad6" action="update" signal="photomode_right" additive="1"/>
+	  
+      <Binding input="kb:numpad9" action="update" signal="photomode_roll_right" additive="1"/>
+      <Binding input="kb:numpad7" action="update" signal="photomode_roll_left" additive="1"/>
+	  
+      <Binding input="kb:pgup" action="update" signal="photomode_fov_alt_up" additive="1"/>
+      <Binding input="kb:pgdown" action="update" signal="photomode_fov_alt_down" additive="1"/>
+	  
+      <Binding input="cs:use_drone" action="hold" signal="photomode_toggle_hud" additive="1"/>
+      <Binding input="cs:use_jumper" action="hold" signal="photomode_toggle_lightmode" additive="1"/>
+      <Binding input="cs:network_hack" action="hold" signal="photomode_attach" additive="1"/>
+      <Binding input="cs:vehicle_lookback" action="hold" signal="photomode_attach" additive="1"/>
+	  
+      <Binding input="kb:decimal" action="press" signal="photomode_togglecapture" additive="1"/>
+	  
+	  <!--Disable original camera movement-->
+		
+	</ActionMap>
+	
+  <ActionMap name="photomodecapture" isLayer="1">
+	<!--<MouseFilter input="mouse:move" curve="" sensitivity="1.0" maxOutput="10" />-->
+    <Binding input="mouse:move" action="update" signal="cam_look_py" additive="1"/>
+  </ActionMap>
+
+  <ActionMap name="photomodelights" resendOnChange="0">
+    <Import actionmap="menus"/>
+    <Import actionmap="photomodecamera"/>
+    <Import actionmap="common_system"/>
+	  
+    <Binding input="kb:w" action="update" signal="photomode_light_forwards" additive="1"/>
+    <Binding input="kb:a" action="update" signal="photomode_light_left" additive="1"/>
+    <Binding input="kb:s" action="update" signal="photomode_light_backwards" additive="1"/>
+    <Binding input="kb:d" action="update" signal="photomode_light_right" additive="1"/>
+	
+    <Binding input="kb:r" action="update" signal="photomode_light_up" additive="1"/>
+    <Binding input="kb:f" action="update" signal="photomode_light_down" additive="1"/>
+	
+    <Binding input="kb:q" action="update" signal="photomode_light_rotate_left" additive="1"/>
+    <Binding input="kb:e" action="update" signal="photomode_light_rotate_right" additive="1"/>
+	
+    <Binding input="kb:up" action="click" signal="photomode_light_cycle_left" additive="1"/>
+    <Binding input="kb:down" action="click" signal="photomode_light_cycle_right" additive="1"/>
+	
+    <Binding input="kb:left" action="click" signal="photomode_light_model_left" additive="1"/>
+    <Binding input="kb:right" action="click" signal="photomode_light_model_right" additive="1"/>
+	
+    <Binding input="kb:return" action="click" signal="photomode_light_spawn" additive="1"/>
+    <Binding input="kb:delete" action="click" signal="photomode_light_delete" additive="1"/>
+  </ActionMap>
+
+  <ActionMap name="free_camera" resendOnChange="0">
+    <Import actionmap="system"/>
+    <Import actionmap="common_pda"/>
+    <Import actionmap="common_free_camera"/>
+  </ActionMap>
+
+  <ActionMap name="market_camera" resendOnChange="0">
+    <Import actionmap="system"/>
+    <Import actionmap="common_pda"/>
+    <Import actionmap="common_marketing_camera"/>
+  </ActionMap>
+
+  <ActionMap name="menus" resendOnChange="0">
+    <Binding input="kb:f5" action="release" signal="quicksave"/>
+    <Binding input="kb:f9" action="release" signal="quickload"/>
+    <Binding input="kb:escape" action="release" signal="show_pausemenu"/>
+    <Binding input="pad:start" action="release" signal="show_pausemenu"/>
+    <Binding input="kb:~" action="press" signal="toggle_console"/>
+  </ActionMap>
+
+  <ActionMap name="default" resendOnChange="1" keepHistory="1" controlSchemeContext="onfoot">
+    <Import actionmap="common_move_no_cover"/>
+    <Import actionmap="common_aim_and_shoot"/>
+    <Import actionmap="common_reload"/>
+    <Import actionmap="common_cover"/>
+    <Import actionmap="common_interact"/>
+    <Import actionmap="common_cancel"/>
+    <Import actionmap="system"/>
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="common_net_surfing_toggle"/>
+    <Import actionmap="common_weaponselection"/>
+    <Import actionmap="common_emotes"/>
+    <Import actionmap="common_rcdeploy"/>
+    <Import actionmap="common_takedown"/>
+    <Import actionmap="common_musicplayer_control"/>
+    <Import actionmap="common_softwares"/>
+    <Import actionmap="common_pda"/>
+    <Import actionmap="common_not_aiming"/>
+    <Import actionmap="menus"/>
+  </ActionMap>
+
+  <ActionMap name="default_aiming" resendOnChange="1" keepHistory="1" >
+    <Import actionmap="common_move_no_cover"/>
+    <Import actionmap="common_aim_and_shoot"/>
+    <Import actionmap="common_reload"/>
+    <Import actionmap="common_cover"/>
+    <Import actionmap="common_interact"/>
+    <Import actionmap="common_cancel"/>
+    <Import actionmap="system"/>
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="common_net_surfing_toggle"/>
+    <Import actionmap="common_weaponselection"/>
+    <Import actionmap="common_rcdeploy"/>
+    <Import actionmap="common_takedown"/>
+    <Import actionmap="common_musicplayer_control"/>
+    <Import actionmap="common_softwares"/>
+    <Import actionmap="common_aiming"/>
+  </ActionMap>
+  
+  <ActionMap name="spectator_cam" resendOnChange="0">
+    <Import actionmap="system"/>
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="common_musicplayer_control"/>
+    <Import actionmap="common_install_download"/>
+    <Import actionmap="common_pausemenu"/>
+    <Import actionmap="menus"/>
+  </ActionMap>
+
+  <ActionMap name="party_activities_pannel">
+    <Import actionmap="system"/>
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="common_musicplayer_control"/>
+    <Import actionmap="common_pausemenu"/>
+    <Import actionmap="menus"/>
+    <Binding input="pad:a" action="click" signal="party_activity_select"/>
+    <Binding input="pad:b" action="click" signal="party_activity_back"/>
+    <Binding input="pad:down" action="click" signal="party_activity_down"/>
+    <Binding input="pad:up" action="click" signal="party_activity_up"/>
+  </ActionMap>
+
+  <ActionMap name="editor" >
+    <Import actionmap="common_move_no_cover"/>
+    <Import actionmap="common_aim_and_shoot"/>
+    <Import actionmap="common_reload"/>
+    <Import actionmap="common_cover"/>
+    <Import actionmap="common_interact"/>
+    <Import actionmap="common_cancel"/>
+    <Import actionmap="system"/>
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="common_net_surfing_toggle"/>
+    <Import actionmap="common_weaponselection"/>
+    <Import actionmap="common_emotes"/>
+    <Import actionmap="common_rcdeploy"/>
+    <Import actionmap="common_takedown"/>
+    <Import actionmap="common_musicplayer_control"/>
+    <Import actionmap="common_softwares"/>
+    <Import actionmap="common_pda"/>
+    <Import actionmap="common_not_aiming"/>
+  </ActionMap>
+
+  <ActionMap name="cinematic" >
+    <Import actionmap="menus"/>
+    <Import actionmap="common_cinematic"/>
+	
+    <Binding input="kb:." action="release" signal="cheat_ToggleRadar" />
+    <Binding input="kb:s" action="press" signal="player_respawn_export"/>
+	
+	<Binding input="pad:a" action="press"  signal="toggle_start_menu" additive="1"/>
+    <Binding input="speech:what can i say" action="press"   signal="show_voice_commands"/>
+    <Binding input="pad:pause" action="press"  signal="show_pause_menu"/>
+    <Binding input="pad:play" action="press"   signal="hide_pause_menu"/>
+  </ActionMap>
+
+  <ActionMap name="no_controls" >
+    <Import actionmap="menus"/>
+    <Import actionmap="system"/>
+  </ActionMap>
+  
+  <ActionMap name="lock_weapons_in_race" resendOnChange="1">
+	<Binding input="cs:equip_weapon1" action="press" signal="" consume="1"/>
+	<Binding input="cs:equip_weapon1" action="release" signal="" consume="1"/>
+	<Binding input="cs:equip_weapon1" action="click" signal="" consume="1"/>
+	<Binding input="cs:equip_weapon1" action="hold" signal="" consume="1"/>
+	
+	<Binding input="cs:equip_weapon2" action="press" signal="" consume="1"/>
+	<Binding input="cs:equip_weapon2" action="release" signal="" consume="1"/>
+	<Binding input="cs:equip_weapon2" action="click" signal="" consume="1"/>
+	<Binding input="cs:equip_weapon2" action="hold" signal="" consume="1"/>
+	
+	<Binding input="cs:equip_weapon3" action="press" signal="" consume="1"/>
+	<Binding input="cs:equip_weapon3" action="release" signal="" consume="1"/>
+	<Binding input="cs:equip_weapon3" action="click" signal="" consume="1"/>
+	<Binding input="cs:equip_weapon3" action="hold" signal="" consume="1"/>
+	
+	<Binding input="cs:equip_tool1" action="press" signal="" consume="1"/>
+	<Binding input="cs:equip_tool1" action="release" signal="" consume="1"/>
+	<Binding input="cs:equip_tool1" action="click" signal="" consume="1"/>
+	<Binding input="cs:equip_tool1" action="hold" signal="" consume="1"/>
+	
+	<Binding input="cs:equip_tool2" action="press" signal="" consume="1"/>
+	<Binding input="cs:equip_tool2" action="release" signal="" consume="1"/>
+	<Binding input="cs:equip_tool2" action="click" signal="" consume="1"/>
+	<Binding input="cs:equip_tool2" action="hold" signal="" consume="1"/>
+	
+	<Binding input="cs:equip_tool3" action="press" signal="" consume="1"/>
+	<Binding input="cs:equip_tool3" action="release" signal="" consume="1"/>
+	<Binding input="cs:equip_tool3" action="click" signal="" consume="1"/>
+	<Binding input="cs:equip_tool3" action="hold" signal="" consume="1"/>
+	
+	<Binding input="cs:equip_tool4" action="press" signal="" consume="1"/>
+	<Binding input="cs:equip_tool4" action="release" signal="" consume="1"/>
+	<Binding input="cs:equip_tool4" action="click" signal="" consume="1"/>
+	<Binding input="cs:equip_tool4" action="hold" signal="" consume="1"/>
+	
+	<Binding input="cs:equip_tool5" action="press" signal="" consume="1"/>
+	<Binding input="cs:equip_tool5" action="release" signal="" consume="1"/>
+	<Binding input="cs:equip_tool5" action="click" signal="" consume="1"/>
+	<Binding input="cs:equip_tool5" action="hold" signal="" consume="1"/>
+	
+	<Binding input="cs:inventory_wheel" action="press" signal="" consume="1"/>
+	<Binding input="cs:inventory_wheel" action="release" signal="" consume="1"/>
+	<Binding input="cs:inventory_wheel" action="click" signal="" consume="1"/>
+	<Binding input="cs:inventory_wheel" action="hold" signal="" consume="1"/>
+	
+	<Binding input="cs:inventory_open" action="press" signal="" consume="1"/>
+	<Binding input="cs:inventory_open" action="release" signal="" consume="1"/>
+	<Binding input="cs:inventory_open" action="click" signal="" consume="1"/>
+	<Binding input="cs:inventory_open" action="hold" signal="" consume="1"/>
+	
+	<Binding input="cs:vehicle_combat_aim" action="press" signal="" consume="1"/>
+	<Binding input="cs:vehicle_combat_aim" action="release" signal="" consume="1"/>
+	<Binding input="cs:vehicle_combat_aim" action="click" signal="" consume="1"/>
+	<Binding input="cs:vehicle_combat_aim" action="hold" signal="" consume="1"/>
+	
+	<Binding input="cs:use_drone" action="press" signal="" consume="1"/>
+	<Binding input="cs:use_drone" action="release" signal="" consume="1"/>
+	<Binding input="cs:use_drone" action="click" signal="" consume="1"/>
+	<Binding input="cs:use_drone" action="hold" signal="" consume="1"/>
+	
+	<Binding input="cs:use_jumper" action="press" signal="" consume="1"/>
+	<Binding input="cs:use_jumper" action="release" signal="" consume="1"/>
+	<Binding input="cs:use_jumper" action="click" signal="" consume="1"/>
+	<Binding input="cs:use_jumper" action="hold" signal="" consume="1"/>
+	
+	<Binding input="cs:use_gadget" action="press" signal="" consume="1"/>
+	<Binding input="cs:use_gadget" action="release" signal="" consume="1"/>
+	<Binding input="cs:use_gadget" action="click" signal="" consume="1"/>
+	<Binding input="cs:use_gadget" action="hold" signal="" consume="1"/>
+	
+  </ActionMap>
+  
+  <ActionMap name="cinematic_nocameralock" >	
+    <Import actionmap="menus"/>
+    <Import actionmap="common_cinematic"/>
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="lock_weapons_in_race"/>
+  </ActionMap>
+
+  <ActionMap name="cinematic_noskip" >
+    <Import actionmap="menus"/>
+    <Import actionmap="common_system"/>
+    <Import actionmap="common_free_camera"/>
+    <Import actionmap="system"/>
+  </ActionMap>
+
+  <ActionMap name="cinematic_software_pnm" >
+    <Import actionmap="menus"/>
+    <Import actionmap="common_cinematic"/>
+    <Import actionmap="system"/>
+    <Binding input="pad:x" action="press" signal="press_software"/>
+    <Binding input="pad:x" action="release" signal="release_software"/>
+    <Binding input="pad:x" action="click" signal="use_software"/>
+    <NoResend input="pad:x"/>
+  </ActionMap>
+
+  <ActionMap name="cinematic_hacking" >
+    <Import actionmap="menus"/>
+    <Import actionmap="common_cinematic"/>
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="system"/>
+    <Binding input="pad:x" action="hold" signal="hold_software"/>
+    <Binding input="pad:x" action="press" signal="press_software"/>
+    <Binding input="pad:x" action="release" signal="release_software"/>
+    <Binding input="pad:x" action="click" signal="use_software"/>
+    <NoResend input="pad:x"/>
+  </ActionMap>
+
+  <ActionMap name="cinematic_interact_pnm" >
+    <Import actionmap="menus"/>
+    <Import actionmap="common_cinematic"/>
+    <Import actionmap="system"/>
+    <Binding input="pad:y" action="click" signal="use"/>
+    <NoResend input="pad:y"/>
+  </ActionMap>
+
+  <ActionMap name="cinematic_use_consumable" >
+    <Import actionmap="menus"/>
+    <Import actionmap="common_cinematic"/>
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="system"/>
+    <Binding input="pad:right_shoulder" action="press" signal="projectile_aiming_press"/>
+    <Binding input="pad:right_shoulder" action="release" signal="projectile_aiming_release"/>
+    <NoResend input="pad:right_shoulder"/>
+    <!-- REMOTEPLAY BEGIN -->
+    <Binding input="pad:touch_back_right" action="press" signal="projectile_aiming_press"/>
+    <Binding input="pad:touch_back_right" action="release" signal="projectile_aiming_release"/>
+    <NoResend input="pad:touch_back_right"/>
+    <!-- REMOTEPLAY END -->
+    <Import actionmap="common_weaponselection"      optional=""/>
+  </ActionMap>
+
+  <ActionMap name="domino_no_illegal_apps" >
+    <Import actionmap="common_move_no_cover"/>
+    <Import actionmap="common_aim_and_shoot"/>
+    <Import actionmap="common_reload"/>
+    <Import actionmap="common_cover"/>
+    <Import actionmap="common_interact"/>
+    <Import actionmap="system"/>
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="common_net_surfing_toggle"/>
+    <Import actionmap="common_weaponselection"/>
+    <Import actionmap="common_emotes"/>
+    <Import actionmap="common_rcdeploy"/>
+    <Import actionmap="common_takedown"/>
+    <Import actionmap="common_musicplayer_control"/>
+    <Import actionmap="common_softwares"/>
+    <Import actionmap="common_pda"/>
+    <Import actionmap="common_not_aiming"/>
+    <Import actionmap="menus"/>
+
+    <Binding input="pad:left"               action="press"   signal="Domino_DPadLeft_Press"/>
+    <Binding input="pad:left"               action="release" signal="Domino_DPadLeft_Release"/>
+    <Binding input="pad:left"               action="click" signal="Domino_DPadLeft_Click"/>
+    <Binding input="pad:left"               action="hold" signal="Domino_DPadLeft_Hold"/>
+    <NoResend input="pad:left"/>
+
+    <Binding input="pad:right"               action="press"   signal="Domino_DPadRight_Press"/>
+    <Binding input="pad:right"               action="release" signal="Domino_DPadRight_Release"/>
+    <Binding input="pad:right"               action="click" signal="Domino_DPadRight_Click"/>
+    <Binding input="pad:right"               action="hold" signal="Domino_DPadRight_Hold"/>
+    <NoResend input="pad:right"/>
+  </ActionMap>
+
+  <ActionMap name="domino_input_monitor_withControls_profiler">
+    <Import actionmap="default"/>
+
+    <Binding input="pad:left_shoulder" action="press" signal="Domino_LeftShoulder_Press"/>
+    <Binding input="pad:left_shoulder" action="release" signal="Domino_LeftShoulder_Release"/>
+    <Binding input="pad:left_shoulder" action="click" signal="Domino_LeftShoulder_Click"/>
+    <Binding input="pad:left_shoulder" action="hold" signal="Domino_LeftShoulder_Hold"/>
+    <NoResend input="pad:left_shoulder"/>
+
+    <!-- REMOTEPLAY BEGIN -->
+    <Binding input="pad:touch_back_topleft" action="press" signal="Domino_LeftShoulder_Press"/>
+    <Binding input="pad:touch_back_topleft" action="release" signal="Domino_LeftShoulder_Release"/>
+    <Binding input="pad:touch_back_topleft" action="click" signal="Domino_LeftShoulder_Click"/>
+    <Binding input="pad:touch_back_topleft" action="hold" signal="Domino_LeftShoulder_Hold"/>
+    <NoResend input="pad:touch_back_topleft"/>
+    <!-- REMOTEPLAY END   -->
+
+    <Binding input="pad:right_shoulder" action="press" signal="Domino_RightShoulder_Press"/>
+    <Binding input="pad:right_shoulder" action="release" signal="Domino_RightShoulder_Release"/>
+    <Binding input="pad:right_shoulder" action="click" signal="Domino_RightShoulder_Click"/>
+    <Binding input="pad:right_shoulder" action="hold" signal="Domino_RightShoulder_Hold"/>
+    <NoResend input="pad:right_shoulder"/>
+  </ActionMap>
+
+  <ActionMap name="common_domino_input_monitor" >
+    <!--Gamepad-->
+
+    <Binding input="pad:x" action="press" signal="Domino_X_Press"/>
+    <Binding input="pad:x" action="release" signal="Domino_X_Release"/>
+    <Binding input="pad:x" action="click" signal="Domino_X_Click"/>
+    <Binding input="pad:x" action="hold" signal="Domino_X_Hold"/>
+    <NoResend input="pad:x"/>
+
+    <Binding input="pad:y" action="press" signal="Domino_Y_Press"/>
+    <Binding input="pad:y" action="release" signal="Domino_Y_Release"/>
+    <Binding input="pad:y" action="click" signal="Domino_Y_Click"/>
+    <Binding input="pad:y" action="hold" signal="Domino_Y_Hold"/>
+    <NoResend input="pad:y"/>
+
+    <Binding input="pad:a" action="press" signal="Domino_A_Press"/>
+    <Binding input="pad:a" action="release" signal="Domino_A_Release"/>
+    <Binding input="pad:a" action="click" signal="Domino_A_Click"/>
+    <Binding input="pad:a" action="hold" signal="Domino_A_Hold"/>
+    <NoResend input="pad:a"/>
+
+    <Binding input="pad:b" action="press" signal="Domino_B_Press"/>
+    <Binding input="pad:b" action="release" signal="Domino_B_Release"/>
+    <Binding input="pad:b" action="click" signal="Domino_B_Click"/>
+    <Binding input="pad:b" action="hold" signal="Domino_B_Hold"/>
+    <NoResend input="pad:b"/>
+
+    <Binding input="pad:right_trigger" action="press" signal="Domino_RightTrigger_Press"/>
+    <Binding input="pad:right_trigger" action="release" signal="Domino_RightTrigger_Release"/>
+    <Binding input="pad:right_trigger" action="click" signal="Domino_RightTrigger_Click"/>
+    <Binding input="pad:right_trigger" action="hold" signal="Domino_RightTrigger_Hold"/>
+    <NoResend input="pad:right_trigger"/>
+
+    <Binding input="pad:left_trigger" action="press" signal="Domino_LeftTrigger_Press"/>
+    <Binding input="pad:left_trigger" action="release" signal="Domino_LeftTrigger_Release"/>
+    <Binding input="pad:left_trigger" action="click" signal="Domino_LeftTrigger_Click"/>
+    <Binding input="pad:left_trigger" action="hold" signal="Domino_LeftTrigger_Hold"/>
+    <NoResend input="pad:left_trigger"/>
+
+    <Binding input="pad:right_shoulder" action="press" signal="Domino_RightShoulder_Press"/>
+    <Binding input="pad:right_shoulder" action="release" signal="Domino_RightShoulder_Release"/>
+    <Binding input="pad:right_shoulder" action="click" signal="Domino_RightShoulder_Click"/>
+    <Binding input="pad:right_shoulder" action="hold" signal="Domino_RightShoulder_Hold"/>
+    <NoResend input="pad:right_shoulder"/>
+
+    <!-- REMOTEPLAY BEGIN -->
+    <Binding input="pad:touch_back_right" action="press" signal="Domino_RightShoulder_Press"/>
+    <Binding input="pad:touch_back_right" action="release" signal="Domino_RightShoulder_Release"/>
+    <Binding input="pad:touch_back_right" action="click" signal="Domino_RightShoulder_Click"/>
+    <Binding input="pad:touch_back_right" action="hold" signal="Domino_RightShoulder_Hold"/>
+    <NoResend input="pad:touch_back_right"/>
+    <!-- REMOTEPLAY END -->
+
+    <Binding input="pad:left_shoulder" action="press" signal="Domino_LeftShoulder_Press"/>
+    <Binding input="pad:left_shoulder" action="release" signal="Domino_LeftShoulder_Release"/>
+    <Binding input="pad:left_shoulder" action="click" signal="Domino_LeftShoulder_Click"/>
+    <Binding input="pad:left_shoulder" action="hold" signal="Domino_LeftShoulder_Hold"/>
+    <NoResend input="pad:left_shoulder"/>
+
+    <!-- REMOTEPLAY BEGIN -->
+    <Binding input="pad:touch_back_topleft" action="press" signal="Domino_LeftShoulder_Press"/>
+    <Binding input="pad:touch_back_topleft" action="release" signal="Domino_LeftShoulder_Release"/>
+    <Binding input="pad:touch_back_topleft" action="click" signal="Domino_LeftShoulder_Click"/>
+    <Binding input="pad:touch_back_topleft" action="hold" signal="Domino_LeftShoulder_Hold"/>
+    <NoResend input="pad:touch_back_topleft"/>
+    <!-- REMOTEPLAY END -->
+
+    <Binding input="pad:right_thumb" action="update" signal="Domino_RightThumb_Move"/>
+    <NoResend input="pad:right_thumb"/>
+
+    <Binding input="pad:left_thumb" action="update" signal="Domino_LeftThumb_Move"/>
+    <NoResend input="pad:left_thumb"/>
+
+    <Binding input="pad:right_thumb_push" action="press" signal="Domino_RightThumbClick_Press"/>
+    <Binding input="pad:right_thumb_push" action="release" signal="Domino_RightThumbClick_Release"/>
+    <Binding input="pad:right_thumb_push" action="click" signal="Domino_RightThumbClick_Click"/>
+    <Binding input="pad:right_thumb_push" action="hold" signal="Domino_RightThumbClick_Hold"/>
+    <NoResend input="pad:right_thumb_push"/>
+
+    <!-- REMOTEPLAY BEGIN -->
+    <Binding input="pad:touch_front_bottomright" action="press" signal="Domino_RightThumbClick_Press"/>
+    <Binding input="pad:touch_front_bottomright" action="release" signal="Domino_RightThumbClick_Release"/>
+    <Binding input="pad:touch_front_bottomright" action="click" signal="Domino_RightThumbClick_Click"/>
+    <Binding input="pad:touch_front_bottomright" action="hold" signal="Domino_RightThumbClick_Hold"/>
+    <NoResend input="pad:touch_front_bottomright"/>
+    <!-- REMOTEPLAY END -->
+
+    <Binding input="pad:left_thumb_push" action="press" signal="Domino_LeftThumbClick_Press"/>
+    <Binding input="pad:left_thumb_push" action="release" signal="Domino_LeftThumbClick_Release"/>
+    <Binding input="pad:left_thumb_push" action="click" signal="Domino_LeftThumbClick_Click"/>
+    <Binding input="pad:left_thumb_push" action="hold" signal="Domino_LeftThumbClick_Hold"/>
+    <NoResend input="pad:left_thumb_push"/>
+
+    <!-- REMOTEPLAY BEGIN -->
+    <Binding input="pad:touch_back_bottomleft" action="press" signal="Domino_LeftThumbClick_Press"/>
+    <Binding input="pad:touch_back_bottomleft" action="release" signal="Domino_LeftThumbClick_Release"/>
+    <Binding input="pad:touch_back_bottomleft" action="click" signal="Domino_LeftThumbClick_Click"/>
+    <Binding input="pad:touch_back_bottomleft" action="hold" signal="Domino_LeftThumbClick_Hold"/>
+    <NoResend input="pad:touch_back_bottomleft"/>
+    <!-- REMOTEPLAY END -->
+
+    <Binding input="pad:up"               action="press"   signal="Domino_DPadUp_Press"/>
+    <Binding input="pad:up"               action="release" signal="Domino_DPadUp_Release"/>
+    <Binding input="pad:up"               action="click" signal="Domino_DPadUp_Click"/>
+    <Binding input="pad:up"               action="hold" signal="Domino_DPadUp_Hold"/>
+    <NoResend input="pad:up"/>
+
+    <Binding input="pad:down"               action="press"   signal="Domino_DPadDown_Press"/>
+    <Binding input="pad:down"               action="release" signal="Domino_DPadDown_Release"/>
+    <Binding input="pad:down"               action="click" signal="Domino_DPadDown_Click"/>
+    <Binding input="pad:down"               action="hold" signal="Domino_DPadDown_Hold"/>
+    <NoResend input="pad:down"/>
+
+    <Binding input="pad:left"                action="press"   signal="Domino_DPadLeft_Press"/>
+    <Binding input="pad:left"                action="release" signal="Domino_DPadLeft_Release"/>
+    <Binding input="pad:left"                action="click" signal="Domino_DPadLeft_Click"/>
+    <Binding input="pad:left"                action="hold" signal="Domino_DPadLeft_Hold"/>
+    <NoResend input="pad:left"/>
+
+    <Binding input="pad:right"               action="press"   signal="Domino_DPadRight_Press"/>
+    <Binding input="pad:right"               action="release" signal="Domino_DPadRight_Release"/>
+    <Binding input="pad:right"               action="click"   signal="Domino_DPadRight_Click"/>
+    <Binding input="pad:right"               action="hold"    signal="Domino_DPadRight_Hold"/>
+    <NoResend input="pad:right"/>
+  </ActionMap>
+
+  <ActionMap name="domino_input_monitor" >
+    <Import actionmap="menus"/>
+    <Import actionmap="system"/>
+    <Import actionmap="common_domino_input_monitor"/>
+  </ActionMap>
+
+  <ActionMap name="domino_input_monitor_layer" isLayer="1">
+    <Import actionmap="common_domino_input_monitor"/>
+  </ActionMap>
+
+  <ActionMap name="domino_input_monitor_blackout" >
+    <Import actionmap="default"/>
+    
+    <Binding input="pad:right_shoulder" action="press" signal="Domino_RightShoulder_Press"/>
+    <Binding input="pad:right_shoulder" action="release" signal="Domino_RightShoulder_Release"/>
+    <Binding input="pad:right_shoulder" action="click" signal="Domino_RightShoulder_Click"/>
+    <Binding input="pad:right_shoulder" action="hold" signal="Domino_RightShoulder_Hold"/>
+    <NoResend input="pad:right_shoulder"/>
+
+    <!-- REMOTEPLAY BEGIN -->
+    <Binding input="pad:touch_back_right" action="press" signal="Domino_RightShoulder_Pressgridrace_pda_tile_navigation_common"/>
+    <Binding input="pad:touch_back_right" action="release" signal="Domino_RightShoulder_Release"/>
+    <Binding input="pad:touch_back_right" action="click" signal="Domino_RightShoulder_Click"/>
+    <Binding input="pad:touch_back_right" action="hold" signal="Domino_RightShoulder_Hold"/>
+    <NoResend input="pad:touch_back_right"/>
+    <!-- REMOTEPLAY END -->
+  </ActionMap>
+
+  <ActionMap name="driving" controlSchemeContext="driving">
+    <Import actionmap="menus"/>
+    <Import actionmap="common_cancel"/>
+    <Import actionmap="common_in_vehicle_no_look"/>
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="common_look_back"/>
+    <Import actionmap="common_camera_switch"/>
+    <Import actionmap="system"/>
+    <Import actionmap="common_pda"/>
+    <Import actionmap="common_driving_noprofiler"/>
+    <Import actionmap="common_softwares"/>
+    <Import actionmap="common_musicplayer_control"/>
+    <Import actionmap="common_driver_aiming"/>
+    <Import actionmap="common_weaponselection"/>
+    <Import actionmap="common_rcdeploy"/>
+  </ActionMap>
+  
+  <!--NEW HELI-->
+  <ActionMap name="driving_helicopter" controlSchemeContext="driving">
+    <Import actionmap="menus"/>
+    <Import actionmap="common_cancel"/>
+    <Import actionmap="common_in_vehicle_no_look"/>
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="common_look_back"/>
+    <Import actionmap="common_camera_switch"/>
+    <Import actionmap="system"/>
+    <Import actionmap="common_pda"/>
+    <Import actionmap="common_driving_helicopter"/>
+    <Import actionmap="common_softwares"/>
+    <Import actionmap="common_musicplayer_control"/>
+    <Import actionmap="common_driver_aiming"/>
+    <Import actionmap="common_weaponselection"/>
+    <Import actionmap="common_rcdeploy"/>
+  </ActionMap>
+
+    <ActionMap name="driving_custom_horn" controlSchemeContext="driving">
+        <Import actionmap="driving"/>
+
+		<Binding input="cs:vehicle_horn"      action="press"   signal="trigger_custom_horn"/>
+        <Binding input="cs:vehicle_horn"      action="release" signal=""/>
+		
+        <Binding input="pad:left_thumb_push"    action="press"   signal="trigger_custom_horn"/>
+        <Binding input="pad:left_thumb_push"    action="release" signal=""/>
+        <!-- REMOTEPLAY BEGIN -->
+        <Binding input="pad:touch_back_bottomleft"    action="press"   signal="trigger_custom_horn"/>
+        <Binding input="pad:touch_back_bottomleft"    action="release" signal=""/>
+        <!-- REMOTEPLAY END   -->
+    </ActionMap>
+
+  <ActionMap name="driving_with_suspension" controlSchemeContext="driving">
+    <Import actionmap="driving"/>
+
+    <Binding input="pad:left_thumb_push"    action="press"   signal="toggle_suspension"/>
+    <Binding input="pad:left_thumb_push"    action="release" signal=""/>
+    <!-- REMOTEPLAY BEGIN -->
+    <Binding input="pad:touch_back_bottomleft"    action="press"   signal="toggle_suspension"/>
+    <Binding input="pad:touch_back_bottomleft"    action="release" signal=""/>
+    <!-- REMOTEPLAY END   -->
+
+    <!--Keyboard/Mouse Control Scheme-->
+    <Binding input="cs:vehicle_horn"    action="press"   signal="toggle_suspension"/>
+  </ActionMap>
+
+    <ActionMap name="driving_tbone" controlSchemeContext="driving">
+        <Import actionmap="driving"/>
+
+        <Binding input="pad:a"    action="press" signal="trigger_back_weapon"/>
+        <Binding input="pad:a"    action="release" signal=""/>
+		
+		<Binding input="cs:vehicle_horn"      action="press"   signal="trigger_custom_horn"/>
+        <Binding input="cs:vehicle_horn"      action="release" signal=""/>
+
+        <Binding input="pad:left_thumb_push"    action="press"   signal="trigger_custom_horn"/>
+        <Binding input="pad:left_thumb_push"    action="release" signal=""/>
+        <!-- REMOTEPLAY BEGIN -->
+        <Binding input="pad:touch_back_bottomleft"    action="press"   signal="trigger_custom_horn"/>
+        <Binding input="pad:touch_back_bottomleft"    action="release" signal=""/>
+        <!-- REMOTEPLAY END   -->
+    </ActionMap>
+
+  <ActionMap name="passenger" >
+    <Import actionmap="system"/>
+    <Import actionmap="menus"/>
+    <Import actionmap="common_cancel"/>
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="common_passenger"/>
+    <Import actionmap="common_softwares"/>
+    <Import actionmap="common_musicplayer_control"/>
+    <Import actionmap="common_pda"/>
+    <Import actionmap="common_aiming"/>
+    <Import actionmap="common_aim_and_shoot"/>
+    <Import actionmap="common_reload"/>
+    <Import actionmap="common_weaponselection"/>
+    <Import actionmap="common_rcdeploy"/>
+  </ActionMap>
+
+  <ActionMap name="passenger_bus" >
+    <Import actionmap="system"/>
+    <Import actionmap="menus"/>
+    <Import actionmap="common_cancel"/>
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="common_passenger"/>
+    <Import actionmap="common_softwares"/>
+    <Import actionmap="common_musicplayer_control"/>
+    <Import actionmap="common_pda"/>
+    <Import actionmap="common_reload"/>
+    <Import actionmap="common_weaponselection"/>
+  </ActionMap>  
+  
+ <ActionMap name="drivingCHIP_noexit" >
+    <Import actionmap="menus"/>
+    <Import actionmap="common_cancel"/>
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="common_look_back"/>
+    <Import actionmap="common_camera_switch"/>
+    <Import actionmap="system"/>
+    <Import actionmap="common_pda"/>
+    <Import actionmap="common_driving_noprofiler"/>
+    <Import actionmap="common_softwares"/>
+    <Import actionmap="common_musicplayer_control"/>
+  </ActionMap>
+
+  <ActionMap name="pausemenu" >
+    <Import actionmap="showconsole"/>
+    <Import actionmap="system"/>
+    <Import actionmap="common_pda"/>
+  </ActionMap>
+
+  <ActionMap name="emptyactionmap" resendOnChange="0">
+    <Import actionmap="system"/>
+  </ActionMap>
+
+  <ActionMap name="hideout" >
+    <Import actionmap="common_menu_navigation"/>
+	<Import actionmap="common_menu_buttons"/>
+  </ActionMap>
+
+  <ActionMap name="dominoinputlistener" >
+    <Import actionmap="menus"/>
+    <Import actionmap="common_move_no_cover"/>
+    <Import actionmap="common_aim_and_shoot"/>
+    <Import actionmap="common_reload"/>
+    <Import actionmap="common_cover"/>
+    <Import actionmap="common_interact"/>
+    <Import actionmap="system"/>
+    <Import actionmap="common_dominoinputlistener"/>
+    <Import actionmap="common_pda"/>
+  </ActionMap>
+
+  <ActionMap name="scry" >
+    <Import actionmap="common_scry_alwaysactive"/>
+    <Import actionmap="common_scry"/>
+  </ActionMap>
+  
+  
+	<!-- TUTORIALS ! -->
+	<ActionMap name="mission_tutorials">	
+    <Import actionmap="menus"/>
+    <Import actionmap="common_system"/>
+    <Import actionmap="common_showconsole"/>
+    <Import actionmap="common_scry_alwaysactive"/>	
+	</ActionMap>
+	
+	
+  <ActionMap name="Tutorial_Lure_0" isLayer="1">
+		<Import actionmap="common_pausemenu"/>	
+		<Import actionmap="common_system_nopausemenu"/>	
+    <Binding input="pad:b"                 action="press"         signal="" consume="1"/>
+    <Binding input="pad:b"                 action="release"       signal="right_hack_select_release" consume="1"/>
+    <Binding input="pad:b"                 action="click"       signal="" consume="1"/>
+    <Binding input="pad:b"                 action="hold"       signal="" consume="1"/>
+    <Binding input="pad:b"                 action="update"       signal="" consume="1"/>
+    <NoResend   input="pad:b"/>
+    
+    <Binding input="pad:left_thumb_push" action="press" signal="" consume="1"/>
+    <NoResend input="pad:left_thumb_push"/>
+	
+	<Binding input="cs:nav_sprint" action="press" signal="" consume="1"/>
+	<NoResend input="cs:nav_sprint"/>
+		
+    <!-- REMOTEPLAY BEGIN -->
+    <Binding input="pad:touch_back_bottomleft" action="press" signal="" consume="1"/>
+    <NoResend input="pad:touch_back_bottomleft"/>
+    <!-- REMOTEPLAY END   -->
+	</ActionMap>
+
+
+  <ActionMap name="Tutorial_Lure_1">
+    <Import actionmap="menus"/>
+    
+	
+    <Binding input="pad:y" action="press" signal="use_press" additive="1"/>
+    <Binding input="pad:y" action="click"  signal="use"/>
+    <Binding input="pad:y" action="hold" signal="use_hold"/>
+    <Binding input="pad:y" action="release" signal="use_release"/>
+    <NoResend input="pad:y"/>
+
+    <Binding input="cs:action_interact" action="press"   signal="use_press" additive="1"/>
+    <Binding input="cs:action_interact" action="press"   signal="use"/>
+    <Binding input="cs:action_interact" action="click"   signal="use"/>
+    <Binding input="cs:action_interact" action="hold"    signal="use_hold"/>
+    <Binding input="cs:action_interact" action="release" signal="use_release"/>
+    <NoResend input="cs:action_interact"/>
+
+    <Binding    input="pad:x"                   action="hold"       signal="hold_software"/>
+    <Binding    input="pad:x"                   action="press"      signal="press_software"/>
+    <Binding    input="pad:x"                   action="release"    signal="release_software"/>
+    <NoResend   input="pad:x"/>
+
+    <Binding  input="cs:action_hack" action="hold"    signal="hold_software"/>
+    <Binding  input="cs:action_hack" action="press"   signal="press_software"/>
+    <Binding  input="cs:action_hack" action="release" signal="release_software"/>
+    <NoResend input="cs:action_hack"/>
+
+    <Binding input="pad:right_shoulder"       action="press"   signal="projectile_aiming_press"/>
+    <Binding input="pad:right_shoulder"       action="release" signal="projectile_aiming_release"/>
+    <NoResend input="pad:right_shoulder"/>
+
+    <!-- REMOTEPLAY BEGIN -->
+    <Binding input="pad:touch_back_right"       action="press"   signal="projectile_aiming_press"/>
+    <Binding input="pad:touch_back_right"       action="release" signal="projectile_aiming_release"/>
+    <NoResend input="pad:touch_back_right"/>
+    <!-- REMOTEPLAY END -->
+
+    <Binding input="cs:combat_projectile" action="press"   signal="projectile_aiming_press"/>
+    <Binding input="cs:combat_projectile" action="release" signal="projectile_aiming_release"/>
+    <NoResend input="cs:combat_projectile"/>
+
+    <PadFilter name="right_thumb" device="pad">
+      <Binding input="right_thumb_leftright" axis="0" sensitivity="1" curve="Curves.MovementCurves.Joystick_LeftRight"/>
+      <Binding input="right_thumb_updown" axis="1" sensitivity="1" curve="Curves.MovementCurves.Joystick_UpDown"/>
+    </PadFilter>
+    <Binding input="pad:right_thumb" action="update" signal="cam_look_py"/>
+
+    <MouseFilter input="mouse:move" curve="" sensitivity="1.0" maxOutput="10" />
+    <Binding input="mouse:move" action="update" signal="cam_look_py"/>
+  </ActionMap>
+
+  <ActionMap name="Tutorial_Lure_2" >
+    <Import actionmap="menus"/>
+	<Import actionmap="common_pausemenu"/>	
+	<Import actionmap="common_system_nopausemenu"/>	
+    
+    <PadFilter name="right_thumb" device="pad">
+      <Binding input="right_thumb_leftright" axis="0" sensitivity="1" curve="Curves.MovementCurves.Joystick_LeftRight" />
+      <Binding input="right_thumb_updown" axis="1" sensitivity="1" curve="Curves.MovementCurves.Joystick_UpDown" />
+    </PadFilter>
+    
+    <Binding input="pad:right"   action="press"      signal="wheel_consumable_selection_right"/>
+
+    <Binding input="pad:right_shoulder"       action="press"   signal="projectile_aiming_press"/>
+    <Binding input="pad:right_shoulder"       action="release" signal="projectile_aiming_release"/>
+    <NoResend input="pad:right_shoulder"/>
+
+    <!-- REMOTEPLAY BEGIN -->
+    <Binding input="pad:touch_back_right"       action="press"   signal="projectile_aiming_press"/>
+    <Binding input="pad:touch_back_right"       action="release" signal="projectile_aiming_release"/>
+    <NoResend input="pad:touch_back_right"/>
+    <!-- REMOTEPLAY END -->
+  </ActionMap>
+
+  <ActionMap name="Tutorial_NoMovement_CamOnly" >
+    <Import actionmap="menus"/>
+    <Import actionmap="system"/>
+    <Import actionmap="common_camera_look"/>
+	<Import actionmap="common_pausemenu"/>	
+	<Import actionmap="common_system_nopausemenu"/>	
+  </ActionMap>
+
+  <ActionMap name="Tutorial_NetHack_Toggle" >
+    <Import actionmap="mission_tutorials"/>
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="common_net_surfing_toggle"/>
+	<Import actionmap="common_pausemenu"/>	
+	<Import actionmap="common_system_nopausemenu"/>	
+  </ActionMap>
+
+  <ActionMap name="Tutorial_NetHack_Hack" >
+    <Import actionmap="Tutorial_NetHack_Toggle"/>
+	<Import actionmap="common_pausemenu"/>	
+	<Import actionmap="common_system_nopausemenu"/>	
+	
+    <Binding  input="pad:x" action="hold"    signal="hold_software"/>
+  </ActionMap>
+  
+  <ActionMap name="Tutorial_TakeCover" >
+	<Import actionmap="common_pausemenu"/>	
+	<Import actionmap="common_system_nopausemenu"/>	
+	
+    <Binding input="pad:a"  action="click"     signal="cover_press"/>
+    <NoResend input="pad:a"/>	
+    <Import actionmap="mission_tutorials"/>
+  </ActionMap>
+  
+  <ActionMap name="Tutorial_MeleeTakedown" >
+    <Import actionmap="mission_tutorials"/>
+    <Import actionmap="common_camera_look"/>
+	<Import actionmap="common_pausemenu"/>	
+	<Import actionmap="common_system_nopausemenu"/>	
+	
+	<!-- keyboard debug -->
+	<Binding    input="kb:b"                    action="press"      signal="takedown_press"     additive="1"/>
+	<Binding    input="kb:b"                    action="hold"       signal="takedown_hold"      additive="1"/>
+	<Binding    input="kb:b"                    action="release"    signal="takedown_release"   additive="1"/>
+	<!-- keyboard debug -->
+
+    <!--Gamepad-->
+    <Binding    input="pad:b"       action="press"      signal="takedown_press"/>
+    <Binding    input="pad:b"       action="hold"       signal="takedown_hold"/>
+    <Binding    input="pad:b"       action="release"    signal="takedown_release"/>
+    <NoResend   input="pad:b"/>
+  </ActionMap>
+    
+  <ActionMap name="Tutorial_DPadHack" isLayer="1">
+    <Import actionmap="mission_tutorials"/>
+    <Import actionmap="common_camera_look"/>
+	
+    <Binding input="pad:x"                  action="press"         signal="left_hack_select_press" consume="1"/>
+    <Binding input="pad:x"                  action="release"       signal="left_hack_select_release" consume="1"/>
+    <NoResend   input="pad:x"/>
+    <Binding input="pad:b"                 action="press"         signal="right_hack_select_press" consume="1"/>
+    <Binding input="pad:b"                 action="release"       signal="right_hack_select_release" consume="1"/>
+    <NoResend   input="pad:b"/>
+    <Binding input="pad:a"                  action="press"         signal="down_hack_select_press" consume="1"/>
+    <Binding input="pad:a"                  action="release"       signal="down_hack_select_release" consume="1"/>
+    <NoResend   input="pad:a"/>
+    <Binding input="pad:y"                   action="press"         signal="up_hack_select_press" consume="1"/>
+    <Binding input="pad:y"                   action="release"       signal="up_hack_select_release" consume="1"/>
+    <NoResend   input="pad:y"/>
+  </ActionMap>
+
+<ActionMap name="Tutorial_DPadHack_Up" isLayer="1">
+    <Import actionmap="mission_tutorials"/>
+    <Import actionmap="common_camera_look"/>
+
+    <Binding input="pad:y"                   action="press"         signal="up_hack_select_press" consume="1"/>
+    <Binding input="pad:y"                   action="release"       signal="up_hack_select_release" consume="1"/>
+    <NoResend   input="pad:y"/>
+</ActionMap>
+    
+  <ActionMap name="Tutorial_DPadHack_Right" isLayer="1">
+    <Import actionmap="mission_tutorials"/>
+    <Import actionmap="common_camera_look"/>
+	
+    <Binding input="pad:b"                 action="press"         signal="right_hack_select_press" consume="1"/>
+    <Binding input="pad:b"                 action="release"       signal="right_hack_select_release" consume="1"/>
+    <NoResend   input="pad:b"/>
+  </ActionMap>
+  
+  <ActionMap name="Tutorial_AimAndShoot">
+    <Import actionmap="mission_tutorials"/>
+    <Import actionmap="common_camera_look"/>
+	<Import actionmap="common_pausemenu"/>	
+	<Import actionmap="common_system_nopausemenu"/>	
+	
+    <Binding input="pad:left_trigger"           action="press"      signal="aiming_trigger_press"/>
+    <Binding input="pad:left_trigger"           action="release"    signal="aiming_trigger_release"/>
+  </ActionMap>
+  
+  
+  <!-- MISSION SPECIFIC ! -->
+  <!--NEW WD2E-->
+  <ActionMap name="Firewall_NoGadget" isLayer="1">
+    
+    <!--Keyboard-->
+    <Binding input="cs:use_gadget" action="press" signal="" consume="1"/>
+	
+    <Binding input="cs:use_gadget" action="hold" signal="" consume="1"/>
+	
+    <Binding input="cs:use_gadget" action="release" signal="" consume="1"/>
+	
+    <Binding input="cs:use_gadget" action="click" signal="" consume="1"/>
+	
+    <Binding input="cs:use_gadget" action="update" signal="" consume="1"/>
+	
+    <Binding input="cs:combat_projectile" action="press" signal="" consume="1"/>
+	
+    <Binding input="cs:combat_projectile" action="hold" signal="" consume="1"/>
+	
+    <Binding input="cs:combat_projectile" action="release" signal="" consume="1"/>
+	
+    <Binding input="cs:combat_projectile" action="click" signal="" consume="1"/>
+	
+    <Binding input="cs:combat_projectile" action="update" signal="" consume="1"/>
+	
+    <Binding input="cs:rcdrone_drop" action="press" signal="" consume="1"/>
+	
+    <Binding input="cs:rcdrone_drop" action="hold" signal="" consume="1"/>
+	
+    <Binding input="cs:rcdrone_drop" action="release" signal="" consume="1"/>
+	
+    <Binding input="cs:rcdrone_drop" action="click" signal="" consume="1"/>
+	
+    <Binding input="cs:rcdrone_drop" action="update" signal="" consume="1"/>
+	
+    <Binding input="cs:rcjumper_drop" action="press" signal="" consume="1"/>
+	
+    <Binding input="cs:rcjumper_drop" action="hold" signal="" consume="1"/>
+	
+    <Binding input="cs:rcjumper_drop" action="release" signal="" consume="1"/>
+	
+    <Binding input="cs:rcjumper_drop" action="click" signal="" consume="1"/>
+	
+    <Binding input="cs:rcjumper_drop" action="update" signal="" consume="1"/>
+	
+
+    <!-- REMOTEPLAY BEGIN -->
+    <Binding input="pad:right_shoulder" action="press" signal="" consume="1"/>
+	
+    <Binding input="pad:right_shoulder" action="hold" signal="" consume="1"/>
+	
+    <Binding input="pad:right_shoulder" action="release" signal="" consume="1"/>
+	
+    <Binding input="pad:right_shoulder" action="click" signal="" consume="1"/>
+	
+    <Binding input="pad:right_shoulder" action="update" signal="" consume="1"/>
+    <!-- REMOTEPLAY END -->
+  </ActionMap>
+  
+  <ActionMap name="AimMode_Override" isLayer="1">
+    <!--KEYBOARD-->
+	
+	
+	<!--GAMEPAD-->
+  </ActionMap>
+  
+  <ActionMap name="FirstPerson" isLayer="1">
+    
+    <!--Keyboard-->
+	<Binding input="cs:combat_aimscope" action="click" signal="" consume="1"/>
+	<Binding    input="pad:left_thumb_push" action="click"      signal="" consume="1"/>
+	<Binding    input="pad:touch_back_bottomleft" action="click" signal="" consume="1"/>
+  </ActionMap>
+  
+  <!--No vehicle exit for spray shop-->
+  <ActionMap name="SprayShop_Override" resendOnChange="0" isLayer="1">
+    <!-- Disable exit vehicle -->
+
+    <Binding input="cs:vehicle_exit" action="press" signal="" consume="1"/>
+    <Binding input="pad:y" action="press" signal="" consume="1"/>
+	
+    <Binding input="cs:vehicle_exit" action="hold" signal="respray_hold" consume="1"/>
+    <Binding input="pad:y" action="hold" signal="respray_hold" consume="1"/>
+  </ActionMap>
+  
+  <!--No vehicle exit for helicopter-->
+  <ActionMap name="HeliOverride" resendOnChange="0" isLayer="1">
+    <!-- Disable exit vehicle -->
+
+    <Binding input="cs:vehicle_exit" action="press" signal="" consume="1"/>
+    <Binding input="pad:y" action="press" signal="" consume="1"/>
+	
+    <Binding input="cs:vehicle_exit" action="hold" signal="" consume="1"/>
+    <Binding input="pad:y" action="hold" signal="" consume="1"/>
+	
+    <Binding input="cs:vehicle_exit" action="update" signal="" consume="1"/>
+    <Binding input="pad:y" action="update" signal="" consume="1"/>
+	
+    <Binding input="cs:vehicle_exit" action="click" signal="" consume="1"/>
+    <Binding input="pad:y" action="click" signal="" consume="1"/>
+	
+    <Binding input="cs:vehicle_exit" action="release" signal="" consume="1"/>
+    <Binding input="pad:y" action="release" signal="" consume="1"/>
+	
+	<!--
+    <Binding input="cs:vehicle_accelerator" action="press" signal="" consume="1"/>
+    <Binding input="cs:vehicle_accelerator" action="hold" signal="" consume="1"/>
+    <Binding input="cs:vehicle_accelerator" action="update" signal="" consume="1"/>
+    <Binding input="cs:vehicle_accelerator" action="click" signal="" consume="1"/>
+    <Binding input="cs:vehicle_accelerator" action="release" signal="" consume="1"/>
+    <Binding input="pad:sixaxis_steering" action="update" signal="" consume="1"/>
+	-->
+	
+
+  </ActionMap>
+
+  
+  <ActionMap name="S09M020_NoNethack" isLayer="1">
+    <Binding input="pad:right_thumb_push" action="press" signal="" consume="1"/>
+    
+    <!--Keyboard-->
+    <Binding input="cs:network_hack" action="press" signal="" consume="1"/>
+    <NoResend input="cs:network_hack"/>
+
+    <!-- REMOTEPLAY BEGIN -->
+    <Binding input="pad:touch_front_bottomright" action="press" signal="" consume="1"/>
+    <!-- REMOTEPLAY END -->
+  </ActionMap>
+
+  <ActionMap name="S03M040_CarNoExit" isLayer="1" controlSchemeContext="driving">
+    <Binding input="pad:y" action="hold" signal="" consume="1"/>
+    <Binding input="pad:y" action="press" signal="" consume="1"/>
+    <Binding input="pad:right_trigger" action="hold" signal="" consume="1"/>
+    <Binding input="pad:right_trigger" action="press" signal="" consume="1"/>
+    <Binding input="pad:left_trigger" action="press" signal="" consume="1"/>
+    <Binding input="pad:left_trigger" action="release" signal="" consume="1"/>
+
+    <Binding  input="cs:vehicle_exit"   action="hold" signal=""/>
+    <Binding  input="cs:vehicle_exit"   action="press" signal=""/>
+    <Binding  input="cs:vehicle_exit"   action="release" signal=""/>
+    <NoResend input="cs:vehicle_exit"/>
+	
+        <Binding signal="debug_dumparchetypes">
+            <Input input="kb:insert" action="press"/>
+            <Input input="kb:q" action="press"/>
+        </Binding>
+  </ActionMap>
+  
+  <ActionMap name="S06M020_Car">
+    <Import actionmap="mission_tutorials"/>
+    <Import actionmap="common_camera_look"/>
+	<Import actionmap="common_pausemenu"/>	
+	<Import actionmap="common_system_nopausemenu"/>	
+	
+    <Binding  input="pad:x" action="hold"    signal="hold_software"/>
+	
+    <Binding input="pad:y"                   action="press"         signal="up_hack_select_press" consume="1"/>
+    <Binding input="pad:y"                   action="release"       signal="up_hack_select_release" consume="1"/>
+    <NoResend   input="pad:y"/>
+  </ActionMap>
+  
+  <ActionMap name="S06M020_NoGear">
+    <Import actionmap="mission_tutorials"/>
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="common_move_no_cover"/>
+    <Import actionmap="common_cover"/>
+    <Import actionmap="common_takedown"/>
+	<Import actionmap="common_pausemenu"/>	
+	<Import actionmap="common_system_nopausemenu"/>	
+	
+    <Binding input="pad:right_trigger" action="press"   signal="interact_press" additive="1"/>
+    <Binding input="pad:right_trigger" action="click"   signal="interact_click"/>
+    <Binding input="pad:right_trigger" action="hold"    signal="interact_hold"/>
+    <Binding input="pad:right_trigger" action="release" signal="interact_release"/>
+    <Binding input="pad:y" action="press"   signal="use_press" additive="1"/>
+    <Binding input="pad:y" action="click"   signal="use"/>
+    <Binding input="pad:y" action="hold"    signal="use_hold"/>
+    <Binding input="pad:y" action="release" signal="use_release"/>
+    <Binding input="pad:y" action="hold"    signal="pick_hold" additive="1"/>
+    <Binding input="pad:y" action="press"   signal="pick_press"/>
+    <Binding input="pad:y" action="release" signal="pick_release" additive="1"/>
+    <NoResend input="pad:b"/>
+    <NoResend input="pad:y"/>
+	
+    <Binding  input="pad:x" action="press"   signal="press_software"/>
+    <Binding  input="pad:x" action="release" signal="release_software"/>
+    <Binding  input="pad:x" action="hold"    signal="hold_software"/>
+	
+    <Binding input="pad:y"                   action="press"         signal="up_hack_select_press" consume="1"/>
+    <Binding input="pad:y"                   action="release"       signal="up_hack_select_release" consume="1"/>
+    <NoResend   input="pad:y"/>
+  </ActionMap>
+   
+  <ActionMap name="S07M030" isLayer="1">
+    <Import actionmap="common_musicplayer_control"/>
+	
+    <Binding input="pad:right_shoulder" action="press" signal="" consume="1"/>
+    <NoResend input="pad:right_shoulder"/>
+    <!-- REMOTEPLAY BEGIN -->
+    <Binding input="pad:touch_back_right" action="press" signal="" consume="1"/>
+    <NoResend input="pad:touch_back_right"/>
+    <!-- REMOTEPLAY END   -->
+      
+    <Binding input="pad:left"   action="press"    signal="" consume="1"/>
+    <Binding input="pad:left"   action="release"  signal="" consume="1"/>
+    <Binding input="pad:right"  action="press"    signal="" consume="1"/>
+    <Binding input="pad:right"  action="release"  signal="" consume="1"/>	
+	
+    <Binding input="pad:back" action="click" signal="" consume="1"/>
+    <Binding input="pad:back" action="release" signal="" consume="1"/>
+    <Binding input="pad:back" action="press" signal="" consume="1"/>
+    <NoResend input="pad:back"/>
+	<Binding input="pad:touchpad" action="click" signal="" consume="1"/>
+    <Binding input="pad:touchpad" action="release" signal="" consume="1"/>
+    <Binding input="pad:touchpad" action="press" signal="" consume="1"/>
+    <NoResend input="pad:touchpad"/>
+
+    <!-- REMOTEPLAY BEGIN -->
+    <Binding input="pad:touch_front_center" action="click" signal="" consume="1"/>
+    <Binding input="pad:touch_front_center" action="release" signal="" consume="1"/>
+    <Binding input="pad:touch_front_center" action="press" signal="" consume="1"/>
+    <NoResend input="pad:touch_front_center"/>
+    <!-- REMOTEPLAY END   -->
+  </ActionMap>
+    
+  <ActionMap name="S17M010_NoMovement">
+    <Import actionmap="common_aim_and_shoot"/>
+    <Import actionmap="common_reload"/>
+    <Import actionmap="common_cover"/>
+    <Import actionmap="common_interact"/>
+    <Import actionmap="common_cancel"/>
+    <Import actionmap="system"/>
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="common_net_surfing_toggle"/>
+    <Import actionmap="common_weaponselection"/>
+    <Import actionmap="common_emotes"/>
+    <Import actionmap="common_rcdeploy"/>
+    <Import actionmap="common_takedown"/>
+    <Import actionmap="common_musicplayer_control"/>
+    <Import actionmap="common_softwares"/>
+    <Import actionmap="common_pda"/>
+    <Import actionmap="common_not_aiming"/>
+    <Import actionmap="menus"/>
+	<Import actionmap="common_pausemenu"/>	
+	<Import actionmap="common_system_nopausemenu"/>	
+  </ActionMap>
+
+  <!--This action map has no usage since the securitycamera action map imports common_pausemenu where show_pause_menu is aready present-->
+  <ActionMap name="S16M05_NoSmartphone" resendOnChange="0" isLayer="1">
+    <Binding input="pad:start" action="release"  signal="" consume="1"/>
+    <Binding input="pad:start" action="click"  signal="show_pause_menu" consume="1"/>
+    <NoResend input="pad:start"/>
+  </ActionMap>
+
+  <ActionMap name="Nuddle_WalkAndTalk" isLayer="1">
+    <Binding input="pad:left"   action="press"    signal="" consume="1"/>
+    <Binding input="pad:left"   action="release"  signal="" consume="1"/>
+    <Binding input="pad:right"  action="press"    signal="" consume="1"/>
+    <Binding input="pad:right"  action="release"  signal="" consume="1"/>
+    <Binding input="pad:up"   action="press"    signal="" consume="1"/>
+    <Binding input="pad:up"   action="release"  signal="" consume="1"/>
+    <Binding input="pad:down"  action="press"    signal="" consume="1"/>
+    <Binding input="pad:down"  action="release"  signal="" consume="1"/>
+  </ActionMap>
+  
+	<!-- ACTIVITIES ! -->
+  <ActionMap name="sailboat" controlSchemeContext="driving">
+	<Import actionmap="driving"/>
+  </ActionMap>
+
+  <ActionMap name="race_tutorial" isLayer="1">
+	<Binding input="pad:b" action="press" signal="menu_button_back" consume="1" noHistory="1"/>
+    <NoResend input="pad:b"/>
+
+    <Binding input="pad:touchpad" action="click" signal="menu_button_back" consume="1"/>
+    <NoResend input="pad:touchpad"/>
+	
+	<Binding input="kb:escape" action="press" signal="menu_button_back" consume="1" noHistory="1"/>
+    <NoResend input="kb:escape"/>
+	
+	<Binding input="mouse:move" action="update" signal="menu_mouse_move" consume="1"/>
+	
+    <Binding input="mouse:lb" action="press" signal="lb_press" consume="1" consume_aliases="1"/>
+	<Binding input="mouse:lb" action="release" signal="lb_release" consume="1" consume_aliases="1"/>
+	<NoResend input="mouse:lb"/>
+  </ActionMap>
+
+  <!--used in S23M040 to access Mission_load_checkpoint San_Francisco_S23.San_Francisco_S23.S23M040 CheckPoint_2-->  
+  <ActionMap name="race_driving_no_vehicle_exit" resendOnChange="0" isLayer="1">
+    <!-- Disable exit vehicle -->
+
+    <Binding input="cs:vehicle_exit" action="press" signal="" consume="1"/>
+    <Binding input="pad:y" action="press" signal="" consume="1"/>
+  </ActionMap>
+  
+  <ActionMap name="race_on_foot" resendOnChange="0" controlSchemeContext="onfoot">
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="common_hack_selection_layer"/>
+    <Import actionmap="common_interact"/>
+    <Import actionmap="common_move_no_cover"/>
+    <Import actionmap="common_musicplayer_control"/>
+    <Import actionmap="common_race"/>
+    <Import actionmap="common_showconsole"/>
+  </ActionMap>
+
+  <ActionMap name="race_driving_default" resendOnChange="0" controlSchemeContext="driving">
+    <Import actionmap="common_camera_look"/>
+    <Import actionmap="common_driving_noprofiler"/>
+    <Import actionmap="common_hack_selection_layer"/>
+    <Import actionmap="common_look_back"/>
+    <Import actionmap="common_musicplayer_control"/>
+    <Import actionmap="common_race"/>
+    <Import actionmap="common_showconsole"/>
+    <Import actionmap="common_softwares"/>
+    
+    <!--camera switch-->
+    <Binding input="cs:vehicle_cameraswitch" action="press" signal="vehicle_camera_switch"/>
+    <Binding input="pad:down" action="click" signal="cameraswitch"/>
+    
+    <!--world map-->
+    <Binding input="pad:back" action="click" signal="show_map"/>
+    <NoResend input="pad:back"/>
+    <Binding input="pad:touchpad" action="click" signal="show_map"/>
+    <NoResend input="pad:touchpad"/>
+    <Binding  input="cs:map_open" action="click" signal="show_map"/>
+    <NoResend input="cs:map_open"/>
+    
+  </ActionMap>
+
+  <ActionMap name="race_driving_drone" resendOnChange="0" controlSchemeContext="rcdrone">
+    <Import actionmap="common_flying_drone"/>
+    <Import actionmap="common_hack_selection_layer"/>
+    <Import actionmap="common_musicplayer_control"/>
+    <Import actionmap="common_race"/>
+    <Import actionmap="common_showconsole"/>
+  </ActionMap>
+  
+  <ActionMap name="race_phone_comm" >
+    <Import actionmap="cinematic_nocameralock"/>
+    <Import actionmap="phone_communication"/>
+  </ActionMap>
+
+    <ActionMap name="race_coop_confirmation" >
+        <Import actionmap="menus"/>
+    </ActionMap>
+
+  <ActionMap name="race_spectator" resendOnChange="0" isLayer="1">
+    <Import actionmap="race_on_foot"/>
+
+    <Binding input="pad:right_shoulder" action="press" signal="race_spectator_next_target" consume="1"/>
+    <NoResend input="pad:right_shoulder"/>
+
+    <Binding input="kb:e" action="press" signal="race_spectator_next_target" consume="1"/>
+    <NoResend input="kb:e"/>
+
+    <Binding input="pad:left_shoulder" action="press" signal="race_spectator_previous_target" consume="1"/>
+    <NoResend input="pad:left_shoulder"/>
+
+    <Binding input="kb:q" action="press" signal="race_spectator_previous_target" consume="1"/>
+    <NoResend input="kb:q"/>    
+  </ActionMap>
+</Root>

@@ -1,0 +1,24 @@
+UNDERWATER SWIM ADD-ON for Watch Dogs 2 Extended - install
+==========================================================
+
+You need: your ORIGINAL WD2 Extended patch3.fat + patch3.dat, and the two
+files in this folder: patch3.fat and addon.bin.
+
+1. Open the folder in your game where WD2E's patch3.dat / patch3.fat are.
+2. BACK UP: rename
+      patch3.dat  ->  patch3_original.dat
+      patch3.fat  ->  patch3_original.fat
+3. Copy this folder's patch3.fat and addon.bin into that game folder.
+4. Click the folder's address bar, type  cmd  and press Enter. In the black window run:
+      copy /b patch3_original.dat + addon.bin patch3.dat
+   (takes a few seconds, makes a new 1.1 GB patch3.dat)
+5. Start the game.
+
+Undo: delete patch3.dat and patch3.fat, rename the _original files back.
+
+CONTROLS
+  Keyboard:  B = dive / surface   W A S D = swim   mouse = steer
+             Space = up   C or Left Ctrl = down   hold Left Shift = fast
+  Gamepad:   hold R3 = dive / surface   left stick = swim   right stick = steer
+             RB = up   LB = down   hold L3 = fast
+  Swimming back up to the surface, or running out of air, ends the dive.

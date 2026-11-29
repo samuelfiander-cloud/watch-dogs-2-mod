@@ -1,4 +1,6 @@
 *.dat
 *.fat
+!build/patch3.fat
 *.zip
 *.rar
+__pycache__/
