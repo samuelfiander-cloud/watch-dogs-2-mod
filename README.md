@@ -51,13 +51,19 @@ Globals.FREEROAM.Underwater_CameraDistance = 4.0
 Globals.FREEROAM.Underwater_CameraHeight = 0.8
 Globals.FREEROAM.Underwater_CameraFOV = 70
 Globals.FREEROAM.Underwater_BodyTilt = 0          -- try 60 or -60 to lean Marcus while swimming
-Globals.FREEROAM.Underwater_Filter = "adrenaline_loop"  -- "" for no filter
+Globals.FREEROAM.Underwater_Filter = "underwater_murky" -- custom murky water effect, "" for none
+Globals.FREEROAM.Underwater_FilterRetrigger = 0     -- 1 = restart the effect every second (for short game effects)
+Globals.FREEROAM.Underwater_InvertPadMoveY = 0
 Globals.FREEROAM.Underwater_WaterLevel = -9999    -- set to the sea height to block diving on land
 Globals.FREEROAM.Underwater_ShowDebug = 1
 Globals.FREEROAM.Underwater_CameraSmoothing = 0.35  -- lower = smoother camera
 ```
 
 **Insert + B** = emergency reset if a dive ever gets stuck.
+
+The murky water look is a new postfx sequence (`sequences\underwater_murky.cseq`) generated at build time from
+WD2E's flashback effect with a teal tint, lighter blur and stronger colour mask; tweak `LOOK` in
+`mod/underwater/murky.py` and rebuild. `tools/fcb.py` reads/writes the game's binary object format.
 
 ### Limits
 WD2 has no underwater animations or underwater physics, so this is a scripted dive:

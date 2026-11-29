@@ -58,6 +58,7 @@ function export:Create(cbox)
   cbox:RegisterGlobals("domino/freeroam/freeroam.globals.lua")
   cbox:RegisterBox("Domino/System/Timer_v2.lua")
   cbox:RegisterBox("Domino/System/inputlistenermonitor_cam.lua")
+  cbox:RegisterBox("Domino/System/PlayerPostFXController.lua")
 end
 
 function export:Init(cbox)
@@ -77,7 +78,9 @@ function export:Init(cbox)
   UW_Default("Underwater_CameraHeight", 0.8)
   UW_Default("Underwater_CameraFOV", 70)
   UW_Default("Underwater_BodyTilt", 0)          --degrees Marcus leans when swimming, try 60 or -60
-  UW_Default("Underwater_Filter", "adrenaline_loop") --screen effect name, "" = none
+  UW_Default("Underwater_Filter", "underwater_murky") --screen effect name, "" = none
+  UW_Default("Underwater_FilterRetrigger", 0)   --1 = re-start the effect every second (for game effects that end quickly)
+  UW_Default("Underwater_InvertPadMoveY", 0)
   UW_Default("Underwater_WaterLevel", -9999)    -- -9999 = dive from wherever you are
   UW_Default("Underwater_ShowDebug", 1)         --show surface height when diving (helps tuning)
   UW_Default("Underwater_CameraSmoothing", 0.35) --0..1, lower = smoother but laggier camera
@@ -95,6 +98,9 @@ function export:Init(cbox)
   self.Seconds = 0
   self.LastFrames = 0
   self.DeadTicks = 0
+  self.PadMoveX, self.PadMoveY, self.PadLookX, self.PadLookY = 0, 0, 0, 0
+  self.MouseX, self.MouseY = 0, 0
+  self.FilterOn = false
   self.Camera = nil
   self.CameraArchetype = "{fa5e98d1-9887-491b-ad84-7c250e55c299}" --same free camera WD2E photo mode uses
 
@@ -141,6 +147,13 @@ function export:Init(cbox)
   l0.Enabled = DummyFunction
   l0.Disabled = DummyFunction
   l0.InputReceived = self.SwimInput
+
+  --[4] murky water screen effect
+  self[4] = cbox:CreateBox("Domino/System/PlayerPostFXController.lua")
+  l0 = self[4]
+  l0._graph = self
+  l0.Played = DummyFunction
+  l0.Stopped = DummyFunction
 end
 
 function export:ShutDown()
@@ -217,21 +230,14 @@ function export:SwimInput()
     self.Fast = 1
   elseif sig == "uw_fast_off" then
     self.Fast = 0
+  --sticks and mouse: keep the latest value, applied once per frame in SwimStep
+  --(the same input can arrive from two key maps in one frame)
   elseif sig == "uw_mouse_move" then
-    local sens = Globals.FREEROAM.Underwater_MouseSensitivity
-    self.Yaw = self.Yaw - (l0.XAxisValue or 0) * sens
-    self.Pitch = UW_Clamp(self.Pitch + (l0.YAxisValue or 0) * sens, -80, 80)
+    self.MouseX, self.MouseY = l0.XAxisValue or 0, l0.YAxisValue or 0
   elseif sig == "uw_pad_look" then
-    local sens = Globals.FREEROAM.Underwater_PadSensitivity
-    local y = l0.YAxisValue or 0
-    if Globals.FREEROAM.Underwater_InvertPadY == 1 then y = -y end
-    self.Yaw = self.Yaw - (l0.XAxisValue or 0) * sens
-    self.Pitch = UW_Clamp(self.Pitch + y * sens, -80, 80)
+    self.PadLookX, self.PadLookY = l0.XAxisValue or 0, l0.YAxisValue or 0
   elseif sig == "uw_pad_move" then
-    local x = l0.XAxisValue or 0
-    local y = l0.YAxisValue or 0
-    if math.abs(x) > 0.15 then self.MoveRight = x * speed end
-    if math.abs(y) > 0.15 then self.MoveForward = y * speed end
+    self.PadMoveX, self.PadMoveY = l0.XAxisValue or 0, l0.YAxisValue or 0
   end
 end
 
@@ -315,7 +321,7 @@ function export:StartDiveInner()
   end)
   if not camOk then self.Camera = nil end
 
-  self:ApplyFilter()
+  SAFE("filter", self.ApplyFilter, self)
   if Globals.FREEROAM.Underwater_ShowDebug == 1 then
     UW_Notify(string.format("Diving! Surface height %.2f", self.SurfaceZ), 3)
   else
@@ -347,6 +353,7 @@ function export:StopDive(showMessage)
       SetEntityAngle(player, 0, 0, self.Yaw or GetEntityAngle(player, 2))
     end)
   end
+  SAFE("stop: filter", self.StopFilter, self)
   SAFE("stop: physics", SetPhysicsEnabled, player, 1)
   SAFE("stop: realign", RealignCameraBehind, player)
   LOG("dive stopped (was diving=" .. tostring(wasDiving) .. ", frames=" .. tostring(self.Frames) .. ")")
@@ -368,8 +375,32 @@ function export:SwimLoop()
   SAFE("SwimLoop", self.SwimStep, self)
 end
 
+function export:ApplySticks()
+  local F = Globals.FREEROAM
+  --mouse
+  if self.MouseX ~= 0 or self.MouseY ~= 0 then
+    self.Yaw = self.Yaw - self.MouseX * F.Underwater_MouseSensitivity
+    self.Pitch = UW_Clamp(self.Pitch + self.MouseY * F.Underwater_MouseSensitivity, -80, 80)
+  end
+  --right stick: steer
+  local lx, ly = self.PadLookX, self.PadLookY
+  if F.Underwater_InvertPadY == 1 then ly = -ly end
+  if math.abs(lx) > 0.12 then self.Yaw = self.Yaw - lx * F.Underwater_PadSensitivity end
+  if math.abs(ly) > 0.12 then self.Pitch = UW_Clamp(self.Pitch + ly * F.Underwater_PadSensitivity, -80, 80) end
+  --left stick: swim
+  local mx, my = self.PadMoveX, self.PadMoveY
+  if F.Underwater_InvertPadMoveY == 1 then my = -my end
+  local speed = F.Underwater_Speed
+  if math.abs(mx) > 0.15 then self.MoveRight = mx * speed end
+  if math.abs(my) > 0.15 then self.MoveForward = my * speed end
+  --mouse deltas are per event; sticks keep sending while held
+  self.MouseX, self.MouseY = 0, 0
+  self.PadLookX, self.PadLookY, self.PadMoveX, self.PadMoveY = 0, 0, 0, 0
+end
+
 function export:SwimStep()
   self.Frames = self.Frames + 1
+  self:ApplySticks()
   local player = GetLocalPlayerEntityId()
   local mult = 1
   if self.Fast == 1 then mult = Globals.FREEROAM.Underwater_FastMultiplier end
@@ -464,8 +495,22 @@ end
 
 function export:ApplyFilter()
   local fx = Globals.FREEROAM.Underwater_Filter
-  if fx ~= nil and fx ~= "" then
+  if fx == nil or fx == "" then return end
+  if Globals.FREEROAM.Underwater_FilterRetrigger == 1 then
     StartPostFxOnPlayer(GetLocalPlayerEntityId(), fx, self, "Event_Played")
+  elseif not self.FilterOn then
+    local b = self[4]
+    b.PlayerEntity = GetLocalPlayerEntityId()
+    b.SequenceName = fx
+    b:StartPostFX()
+    self.FilterOn = true
+  end
+end
+
+function export:StopFilter()
+  if self.FilterOn then
+    self.FilterOn = false
+    self[4]:StopPostFX()
   end
 end
 

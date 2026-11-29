@@ -33,6 +33,8 @@ local function newbox(kind)
   function b:Enable() self.enabled = true end
   function b:Disable() self.enabled = false end
   function b:ShutDown() end
+  function b:StartPostFX() b.fxOn = b.SequenceName end
+  function b:StopPostFX() b.fxOn = nil end
   b.kind = kind
   return b
 end
@@ -65,12 +67,22 @@ assert(math.abs(P.z - (0.3 - 15)) < 1e-6, "max depth not enforced, z=" .. P.z)
 -- 4. camera follows behind and above
 assert(cam and cam.z > P.z, "camera not above player")
 -- 5. mouse steering changes yaw
-local y0 = G.Yaw; press(G[3], "uw_mouse_move", 10, 0); assert(G.Yaw ~= y0, "mouse steering")
+local y0 = G.Yaw; press(G[3], "uw_mouse_move", 10, 0); frame(); assert(G.Yaw ~= y0, "mouse steering")
+-- 5b. right stick steers; the same stick event from two key maps in one frame counts once
+y0 = G.Yaw; press(G[3], "uw_pad_look", 1, 0); press(G[3], "uw_pad_look", 1, 0); frame()
+assert(math.abs((y0 - G.Yaw) - 2.5) < 1e-6, "pad look should apply once per frame, got " .. (y0 - G.Yaw))
+local p0 = G.Pitch; press(G[3], "uw_pad_look", 0, 1); frame(); assert(G.Pitch > p0, "stick up = look up")
+y0 = G.Yaw; frame(); assert(G.Yaw == y0, "released stick must not keep turning")
+-- 5c. left stick swims forward along the steering direction
+local x0, y1 = P.x, P.y; press(G[3], "uw_pad_move", 0, 1); frame()
+assert(P.x ~= x0 or P.y ~= y1, "left stick should move")
+-- 5d. murky effect is on while diving
+assert(G[4].fxOn == "underwater_murky", "murky effect should be playing")
 -- 6. breath runs out -> surfaces
 for i = 1, 60 do second() end
 assert(G.Diving == 0 and P.physics == 1 and not maps.underwater_swim and cam == nil and freed == 1, "did not surface when out of air")
 assert(math.abs(P.z - 0.3) < 1e-6, "not put back on the surface")
-assert(fx > 0, "filter never applied")
+assert(G[4].fxOn == nil, "murky effect should stop when surfacing")
 -- 7. dive again and swim up to the surface -> auto exit
 press(G[2], "uw_toggle")
 for i = 1, 40 do frame() end

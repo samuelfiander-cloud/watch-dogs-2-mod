@@ -28,6 +28,9 @@ UNDERWATER CONTROLS
   Swimming back up to the surface, or running out of air, ends the dive.
   Stuck? Insert + B = emergency reset (puts physics and controls back).
   Max depth is 15 m by default - the game has no seabed in some places.
+  Going under switches on a murky green-blue water effect; it clears when you surface.
+  Controller upside down? Add Globals.FREEROAM.Underwater_InvertPadY = 1 (look)
+  or Globals.FREEROAM.Underwater_InvertPadMoveY = 1 (swim) to WD2E_Config.txt.
 
 BUYABLE HOUSES
   Smart House $150,000, Thruss Penthouse $240,000, CEO House $300,000 (Human Conditions DLC).

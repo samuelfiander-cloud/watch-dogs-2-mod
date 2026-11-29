@@ -4,6 +4,7 @@ Needs `pip install lupa` for the Lua compile checks."""
 import os, sys, xml.dom.minidom
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tools"))
 from wd2fat import read_fat, name_hash
+from fcb import parse as fcb_parse, serialize as fcb_serialize
 
 fat0, dat0, out = sys.argv[1:4]
 _, old = read_fat(fat0); _, new = read_fat(os.path.join(out, "addon.fat"))
@@ -31,6 +32,11 @@ for h in changed:
     b = rd_new(n[h])
     if b[:1] == b"<":
         xml.dom.minidom.parseString(b); print(f"  {h:016X} XML OK")
+    elif b.find(b"nbCF") in (0, 20):
+        off = b.find(b"nbCF")
+        root, end = fcb_parse(b, off)
+        good = end == len(b) and fcb_serialize(root) == b[off:]
+        print(f"  {h:016X} binary object (FCB) {'OK' if good else 'BAD'}"); ok &= good
     elif chk:
         # WD2's Lua accepts "\/" in strings, stock Lua 5.1 does not
         r = chk(b.decode("latin-1").replace("\\/", "/"), f"{h:016X}")

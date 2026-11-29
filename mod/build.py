@@ -44,6 +44,11 @@ def replace_once(data: bytes, anchor: bytes, new: bytes, what: str) -> bytes:
 # ---------------------------------------------------------------- add-ons
 def addon_underwater(get, put):
     d = os.path.join(HERE, "underwater")
+    # murky water screen effect, built from WD2E's flashback effect
+    sys.path.insert(0, d)
+    import murky
+    put(murky.EFFECT_PATH, murky.make_sequence(get(murky.SOURCE_PATH)))
+    put(murky.POSTFX_LIST_HASH, murky.register(get(murky.POSTFX_LIST_HASH)))
     # 1) new script
     put("domino\\freeroam\\underwater_swim.lua", crlf(open(os.path.join(d, "underwater_swim.lua")).read()))
 
@@ -83,7 +88,17 @@ def addon_underwater(get, put):
         '        <Binding input="kb:lctrl" action="update" signal="uw_down" additive="1"/>\n'
         '        <Binding input="kb:lshift" action="press" signal="uw_fast_on" additive="1"/>\n'
         '        <Binding input="kb:lshift" action="release" signal="uw_fast_off" additive="1"/>\n'
-        '        <Binding input="pad:left_thumb" action="update" signal="uw_pad_move" additive="1"/>\n'
+        '        <PadFilter name="uw_lstick" device="pad">\n'
+        '            <Binding input="left_thumb_leftright" axis="0" sensitivity="1" curve="Curves.MovementCurves.Joystick_LeftRight"/>\n'
+        '            <Binding input="left_thumb_updown" axis="1" sensitivity="1" curve="Curves.MovementCurves.Joystick_UpDown"/>\n'
+        '        </PadFilter>\n'
+        '        <PadFilter name="uw_rstick" device="pad">\n'
+        '            <Binding input="right_thumb_leftright" axis="0" sensitivity="1" curve="Curves.MovementCurves.Joystick_LeftRight"/>\n'
+        '            <Binding input="right_thumb_updown" axis="1" sensitivity="1" curve="Curves.MovementCurves.Joystick_UpDown"/>\n'
+        '        </PadFilter>\n'
+        '        <Binding input="pad:uw_lstick" action="update" signal="uw_pad_move" additive="1"/>\n'
+        '        <Binding input="pad:uw_rstick" action="update" signal="uw_pad_look" additive="1"/>\n'
+        '        <Binding input="mouse:move" action="update" signal="uw_mouse_move" additive="1"/>\n'
         '        <Binding input="pad:right_shoulder" action="update" signal="uw_up" additive="1"/>\n'
         '        <Binding input="pad:left_shoulder" action="update" signal="uw_down" additive="1"/>\n'
     ), "input system map")
