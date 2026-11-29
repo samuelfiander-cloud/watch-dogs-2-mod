@@ -61,8 +61,34 @@ WD2 has no underwater animations or underwater physics, so this is a scripted di
 Marcus keeps his surface-swim pose, there is no seabed collision (only the max depth),
 and there is no drowning damage (running out of air pushes you up).
 
+## Add-on: Buyable houses
+
+WD2E's **Smart House**, **Thruss Penthouse** and **CEO House** (Human Conditions DLC) interiors are
+locked until you buy them. A house goes on sale after its story mission; walk up to it to see the price.
+
+| | Keyboard | Gamepad |
+|---|---|---|
+| Buy / set spawn point | tap H at the house | LB + D-pad Left |
+| Travel home | hold H | LB + D-pad Right |
+
+Money is taken with WD2E's own "Remove Cash" reward ($30,000 each), so prices go in $30,000 steps.
+Ownership and spawn points are saved to `WD2_Houses.txt` next to `WD2E_Config.txt`
+(shared by all save slots; delete it to reset).
+
+```lua
+Globals.FREEROAM.Houses_Enabled = 1
+Globals.FREEROAM.Houses_Price_SmartHouse = 150000
+Globals.FREEROAM.Houses_Price_ThrussPenthouse = 240000
+Globals.FREEROAM.Houses_Price_CEOHouse = 300000
+```
+
 ### Rebuilding
 ```
 python mod/build.py patch3_original.fat patch3_original.dat build
 ```
-Offline logic test (stubs the engine): `luajit mod/tests/test_underwater.lua mod/underwater/underwater_swim.lua`
+Checks (need Python + `pip install lupa`, or any LuaJIT):
+```
+python mod/tests/verify_build.py patch3_original.fat patch3_original.dat build
+luajit mod/tests/test_underwater.lua mod/underwater/underwater_swim.lua
+luajit mod/tests/test_houses.lua mod/houses/houses.lua   # run from an empty folder
+```

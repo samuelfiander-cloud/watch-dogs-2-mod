@@ -773,6 +773,10 @@ function MultipleOR:Init(cbox)
   CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_FOCUSC)
   SCRIPT_FOCUSC = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/focus_controller.lua")
   
+  --BUYABLE HOUSES ADD-ON
+  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_HOUSES)
+  SCRIPT_HOUSES = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/houses.lua")
+  
   --UNDERWATER SWIM ADD-ON
   CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_UNDERWATER)
   SCRIPT_UNDERWATER = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/underwater_swim.lua")
@@ -2329,6 +2333,18 @@ MultipleOR = nil<?xml version="1.0" encoding="ISO-8859-1"?>
             <Input input="cs:map_open" action="hold"/>
         </Binding>
 
+        <!--BUYABLE HOUSES ADD-ON-->
+        <Binding input="kb:h" action="click" signal="house_action" additive="1"/>
+        <Binding input="kb:h" action="hold" signal="house_gohome" additive="1"/>
+        <Binding signal="house_action">
+            <Input input="pad:left_shoulder" action="press"/>
+            <Input input="pad:left" action="press"/>
+        </Binding>
+        <Binding signal="house_gohome">
+            <Input input="pad:left_shoulder" action="press"/>
+            <Input input="pad:right" action="press"/>
+        </Binding>
+
         <!--UNDERWATER SWIM ADD-ON: dive key-->
         <Binding input="kb:b" action="press" signal="uw_toggle" additive="1"/>
         <Binding input="pad:right_thumb_push" action="hold" signal="uw_toggle" additive="1"/>
@@ -3699,4 +3715,1009 @@ MultipleOR = nil<?xml version="1.0" encoding="ISO-8859-1"?>
     <Binding input="kb:q" action="press" signal="race_spectator_previous_target" consume="1"/>
     <NoResend input="kb:q"/>    
   </ActionMap>
-</Root>
+</Root>-- *****************************************************************************************
+--
+--		SCRIPT			:	houses.lua
+--		DESCRIPTION		:	Buyable houses add-on for WD2 Extended.
+--							WD2E's Smart House, Thruss Penthouse and CEO House
+--							interiors stay locked until you buy them.
+--
+--		KEYBOARD		:	H (tap)  = buy the house you are at / set your home spawn point
+--							H (hold) = travel to your home
+--		GAMEPAD			:	LB + D-pad Left  = buy / set home spawn point
+--							LB + D-pad Right = travel home
+--
+--		Ownership is saved to WD2_Houses.txt next to WD2E_Config.txt.
+--
+-- *****************************************************************************************
+
+export = {}
+
+local CASH_CHUNK = 30000
+local REMOVE_CASH_ITEM = "Items.12645602516295515460" --WD2E's "Remove Cash" reward, takes $30,000
+local BOUGHT_SOUND = "soundbinary/2956026554.bnk"      --WD2E's "Bought" sound
+
+local HOUSES = {
+  { id = "SmartHouse", name = "Smart House", interior = "Smart House",
+    x = 1552.020752, y = 1294.847900, z = 156.008011, check = "3D", radius = 60,
+    mission = "MissionList.-9223372027348597470", missionName = "Lord of the Wi-Fis", price = 150000 },
+  { id = "ThrussPenthouse", name = "Thruss Penthouse", interior = "Thruss Penthouse",
+    x = 5.521526, y = 263.492798, z = 0, check = "2D", radius = 90,
+    mission = "MissionList.-9223372026898251315", missionName = "Compromised Candidate", price = 240000 },
+  { id = "CEOHouse", name = "CEO House", interior = "CEO House",
+    x = 1479.131958, y = 1485.120850, z = 137.757599, check = "3D", radius = 60,
+    mission = "MissionList.-9223372000673178674", missionName = "Home Investigation (Human Conditions DLC)", price = 300000, dlc2 = true },
+}
+
+local function H_Default(name, value)
+  if Globals.FREEROAM[name] == nil then Globals.FREEROAM[name] = value end
+end
+
+local function H_Notify(msg, seconds)
+  if isScripthookInstalled ~= nil and isScripthookInstalled() == 1 then
+    ScriptHook.ShowNotification("<font size='25'>[BULLETICON] REAL ESTATE [BULLETICON]\n" .. msg .. "</font>", seconds or 4)
+  end
+  print("HOUSES: " .. msg)
+end
+
+local function H_Money(n)
+  local s = tostring(math.floor(n))
+  local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+  if out:sub(1, 1) == "," then out = out:sub(2) end
+  return "$" .. out
+end
+
+local function H_Price(house)
+  local p = Globals.FREEROAM["Houses_Price_" .. house.id] or house.price
+  local chunks = math.max(1, math.ceil(p / CASH_CHUNK))
+  return chunks * CASH_CHUNK, chunks
+end
+
+local function H_Distance(house)
+  local e = GetLocalPlayerEntityId()
+  local dx = house.x - GetEntityPosition(e, 0)
+  local dy = house.y - GetEntityPosition(e, 1)
+  if house.check == "2D" then return math.sqrt(dx * dx + dy * dy) end
+  local dz = house.z - GetEntityPosition(e, 2)
+  return math.sqrt(dx * dx + dy * dy + dz * dz)
+end
+
+local function H_StoryUnlocked(house)
+  if house.dlc2 then
+    return checkInteriorDLC2 ~= nil and checkInteriorDLC2(house.mission) == 1
+  end
+  return IsMissionPlayed(house.mission) == 1
+end
+
+local function H_SaveFilePath()
+  local paths = { "WD2E_Config.txt", "../WD2E_Config.txt" }
+  for _, p in ipairs(paths) do
+    local f = io.open(p, "r")
+    if f then
+      f:close()
+      return (p:gsub("WD2E_Config%.txt$", "WD2_Houses.txt"))
+    end
+  end
+  return "WD2_Houses.txt"
+end
+
+--Used by the patched interiors_core.lua: 1 = interior may load
+HouseAccess = function(interiorName)
+  if Globals.FREEROAM.Houses_Enabled ~= 1 then return 1 end
+  for _, h in ipairs(HOUSES) do
+    if h.interior == interiorName then
+      if Globals.FREEROAM.House_Owned[h.id] == 1 then return 1 end
+      return 0
+    end
+  end
+  return 1
+end
+
+function export:LuaDependencies()
+  return {}
+end
+
+function export:Create(cbox)
+  cbox:RegisterGlobals("domino/freeroam/freeroam.globals.lua")
+  cbox:RegisterBox("Domino/System/Timer_v2.lua")
+  cbox:RegisterBox("Domino/System/inputlistenermonitor_cam.lua")
+  cbox:RegisterBox("Domino/System/PlaySound_v2.lua")
+end
+
+function export:Init(cbox)
+  local l0
+  H_Default("Houses_Enabled", 1)
+  H_Default("Houses_Price_SmartHouse", 150000)
+  H_Default("Houses_Price_ThrussPenthouse", 240000)
+  H_Default("Houses_Price_CEOHouse", 300000)
+  if type(Globals.FREEROAM.House_Owned) ~= "table" then Globals.FREEROAM.House_Owned = {} end
+  if type(Globals.FREEROAM.House_Spawn) ~= "table" then Globals.FREEROAM.House_Spawn = {} end
+
+  self.SavePath = H_SaveFilePath()
+  self:LoadOwnership()
+  self.Near = {}
+  self.PendingCheck = nil
+  self.Teleporting = 0
+
+  --[0] 1 second proximity loop
+  self[0] = cbox:CreateBox("Domino/System/Timer_v2.lua")
+  l0 = self[0]
+  l0._graph = self
+  l0.Out = DummyFunction
+  l0.Started = DummyFunction
+  l0.Stopped = DummyFunction
+  l0.Paused = DummyFunction
+  l0.Resumed = DummyFunction
+  l0.TimeElapsed = self.Loop
+  l0.LoopingEnded = DummyFunction
+  l0.GotTime = DummyFunction
+
+  --[1] teleport landing timer (gives physics back once the house has streamed in)
+  self[1] = cbox:CreateBox("Domino/System/Timer_v2.lua")
+  l0 = self[1]
+  l0._graph = self
+  l0.Out = DummyFunction
+  l0.Started = DummyFunction
+  l0.Stopped = DummyFunction
+  l0.Paused = DummyFunction
+  l0.Resumed = DummyFunction
+  l0.TimeElapsed = self.Landed
+  l0.LoopingEnded = DummyFunction
+  l0.GotTime = DummyFunction
+
+  --[2] keys
+  self[2] = cbox:CreateBox("Domino/System/inputlistenermonitor_cam.lua")
+  l0 = self[2]
+  l0._graph = self
+  l0.Out = DummyFunction
+  l0.Enabled = DummyFunction
+  l0.Disabled = DummyFunction
+  l0.InputReceived = self.KeyPressed
+
+  --[3] purchase sound
+  self[3] = cbox:CreateBox("Domino/System/PlaySound_v2.lua")
+  l0 = self[3]
+  l0._graph = self
+  l0.Out = DummyFunction
+  l0.Started = DummyFunction
+  l0.Finished = DummyFunction
+end
+
+function export:ShutDown()
+  if self.Teleporting == 1 then SetPhysicsEnabled(GetLocalPlayerEntityId(), 1) end
+  for k, v in pairs(self) do
+    if type(v) == "table" and v.ShutDown ~= self.ShutDown and v ~= self._graph and v.ShutDown ~= nil then
+      v:ShutDown()
+    end
+  end
+end
+
+function export:In()
+  local l0
+  l0 = self[2]
+  l0.Player = GetLocalPlayerEntityId()
+  l0.Input = { "house_action", "house_gohome" }
+  l0:Enable()
+  l0 = self[0]
+  l0.Seconds = 1
+  l0:Start()
+end
+
+-- *****************************************************************************************
+-- Saving
+-- *****************************************************************************************
+
+function export:LoadOwnership()
+  local f = io.open(self.SavePath, "r")
+  if not f then return end
+  local src = f:read("*a")
+  f:close()
+  local chunk = loadstring(src, "@" .. self.SavePath)
+  if chunk then
+    local ok, err = pcall(chunk)
+    if not ok then print("HOUSES: could not read save file: " .. tostring(err)) end
+  end
+  if type(Globals.FREEROAM.House_Owned) ~= "table" then Globals.FREEROAM.House_Owned = {} end
+  if type(Globals.FREEROAM.House_Spawn) ~= "table" then Globals.FREEROAM.House_Spawn = {} end
+end
+
+function export:SaveOwnership()
+  local lines = { "-- Buyable houses add-on save file. Delete it to reset all houses.",
+                  "Globals.FREEROAM.House_Owned = {}", "Globals.FREEROAM.House_Spawn = {}" }
+  for _, h in ipairs(HOUSES) do
+    if Globals.FREEROAM.House_Owned[h.id] == 1 then
+      lines[#lines + 1] = string.format("Globals.FREEROAM.House_Owned.%s = 1", h.id)
+    end
+    local s = Globals.FREEROAM.House_Spawn[h.id]
+    if type(s) == "table" then
+      lines[#lines + 1] = string.format("Globals.FREEROAM.House_Spawn.%s = {%.6f, %.6f, %.6f, %.3f}", h.id, s[1], s[2], s[3], s[4])
+    end
+  end
+  if Globals.FREEROAM.House_HomeId ~= nil then
+    lines[#lines + 1] = string.format("Globals.FREEROAM.House_HomeId = %q", Globals.FREEROAM.House_HomeId)
+  end
+  local f = io.open(self.SavePath, "w")
+  if not f then
+    H_Notify("[CSS_RED]Could not write " .. self.SavePath .. "[CSS_END]\nYour purchase will be lost when you quit.", 6)
+    return false
+  end
+  f:write(table.concat(lines, "\n") .. "\n")
+  f:close()
+  return true
+end
+
+-- *****************************************************************************************
+-- Loop: "for sale" / "welcome home" prompts
+-- *****************************************************************************************
+
+function export:Loop()
+  local l0
+  self = self._graph
+  l0 = self[0]
+  l0.Seconds = 1
+  l0:Start()
+  if Globals.FREEROAM.Houses_Enabled ~= 1 then return end
+
+  --check last purchase actually took the money
+  if self.PendingCheck ~= nil then
+    if GetCash() >= self.PendingCheck then
+      H_Notify("[CSS_RED]Heads up:[CSS_END] the money for that house did not seem to leave your account.", 5)
+    end
+    self.PendingCheck = nil
+  end
+
+  for _, h in ipairs(HOUSES) do
+    local inside = H_Distance(h) < h.radius
+    if inside and not self.Near[h.id] then
+      self.Near[h.id] = true
+      if Globals.FREEROAM.House_Owned[h.id] == 1 then
+        H_Notify("Welcome home: " .. h.name .. "\nTap H to set your spawn point here.", 4)
+      elseif H_StoryUnlocked(h) then
+        H_Notify("[CSS_RED]FOR SALE[CSS_END]: " .. h.name .. "\n" .. H_Money(H_Price(h)) .. "  -  tap H to buy", 6)
+      end
+    elseif not inside and self.Near[h.id] then
+      self.Near[h.id] = nil
+    end
+  end
+end
+
+-- *****************************************************************************************
+-- Keys
+-- *****************************************************************************************
+
+function export:KeyPressed()
+  local l0
+  self = self._graph
+  if Globals.FREEROAM.Houses_Enabled ~= 1 then return end
+  l0 = self[2]
+  local sig = string.lower(l0.eventSignal or "")
+  if sig == "house_action" then
+    self:Action()
+  elseif sig == "house_gohome" then
+    self:GoHome()
+  end
+end
+
+function export:Action()
+  for _, h in ipairs(HOUSES) do
+    if H_Distance(h) < h.radius then
+      if Globals.FREEROAM.House_Owned[h.id] == 1 then
+        self:SetSpawn(h)
+      else
+        self:Buy(h)
+      end
+      return
+    end
+  end
+end
+
+function export:Buy(h)
+  local l0
+  if not H_StoryUnlocked(h) then
+    H_Notify(h.name .. " is not on the market yet.\nFinish the story mission '" .. h.missionName .. "' first.", 5)
+    return
+  end
+  local price, chunks = H_Price(h)
+  local cash = GetCash()
+  if cash < price then
+    H_Notify("Not enough cash for " .. h.name .. ".\nPrice " .. H_Money(price) .. ", you have " .. H_Money(cash) .. ".", 5)
+    return
+  end
+  for i = 1, chunks do
+    ExecuteReward_V2(GetLocalPlayerEntityId(), REMOVE_CASH_ITEM, 1)
+  end
+  self.PendingCheck = cash
+  Globals.FREEROAM.House_Owned[h.id] = 1
+  if Globals.FREEROAM.House_HomeId == nil then Globals.FREEROAM.House_HomeId = h.id end
+  self:SetSpawn(h, true)
+  SaveTheGame()
+  l0 = self[3]
+  l0.SoundId = BOUGHT_SOUND
+  l0:Play()
+  H_Notify("You bought the " .. h.name .. " for " .. H_Money(price) .. "!\nHold H anywhere to travel home.", 6)
+end
+
+function export:SetSpawn(h, silent)
+  local e = GetLocalPlayerEntityId()
+  Globals.FREEROAM.House_Spawn[h.id] = { GetEntityPosition(e, 0), GetEntityPosition(e, 1), GetEntityPosition(e, 2), GetEntityAngle(e, 2) }
+  Globals.FREEROAM.House_HomeId = h.id
+  local saved = self:SaveOwnership()
+  if not silent and saved then
+    H_Notify("Spawn point set. " .. h.name .. " is now your home.\nHold H anywhere to come back here.", 4)
+  end
+end
+
+function export:GoHome()
+  local l0
+  local id = Globals.FREEROAM.House_HomeId
+  local s = id and Globals.FREEROAM.House_Spawn[id]
+  if id == nil or Globals.FREEROAM.House_Owned[id] ~= 1 or type(s) ~= "table" then
+    H_Notify("You don't own a home yet.", 3)
+    return
+  end
+  if self.Teleporting == 1 then return end
+  if Globals.FREEROAM.Wasted == 1 then return end
+  self.Teleporting = 1
+  local e = GetLocalPlayerEntityId()
+  SetPhysicsEnabled(e, 0)
+  SetEntityPosition(e, s[1], s[2], s[3])
+  SetEntityAngle(e, 0, 0, s[4])
+  RealignCameraBehind(e)
+  l0 = self[1]
+  l0.Seconds = 2.5
+  l0:Start()
+end
+
+function export:Landed()
+  local l0
+  self = self._graph
+  local id = Globals.FREEROAM.House_HomeId
+  local s = id and Globals.FREEROAM.House_Spawn[id]
+  local e = GetLocalPlayerEntityId()
+  if type(s) == "table" then SetEntityPosition(e, s[1], s[2], s[3]) end
+  SetPhysicsEnabled(e, 1)
+  self.Teleporting = 0
+end
+
+_compilerVersion = 4
+-- *****************************************************************************************
+-- *****************************************************************************************
+-- *****************************************************************************************
+--
+--		SCRIPT			:	interiors_core.lua
+--		AUTHOR			:	HeySlickThatsMe
+--		DESCRIPTION		:	Core interior script that handles all the coordinate stuff
+--							and is used to load interiors depending on the proximity and
+--							checking whether a mission is complete
+--							
+--							
+--							
+--
+-- *****************************************************************************************
+-- *****************************************************************************************
+-- *****************************************************************************************
+
+export = {}
+
+function export:LuaDependencies()
+  return {}
+end
+function export:Create(cbox)
+  cbox:RegisterGlobals("domino/freeroam/freeroam.globals.lua")
+  cbox:RegisterBox("Domino/System/Timer_v2.lua")
+  cbox:RegisterBox("Domino/System/InteractionScriptMonitor_v2.lua")
+  cbox:RegisterBox("Domino/System/TeleportToSpawnPoint.lua")
+  cbox:RegisterBox("Domino/System/LMALayerController.lua")
+  cbox:RegisterBox("Domino/System/ShopMonitor.lua")
+end
+function export:Init(cbox)
+  local l0
+  
+  self.InteriorTable_Base = {
+  --X, Y, Z, Range, CheckType, Bool, AccessID, MissionList, Dummy_Load, Script_Load, Dummy_Unload, Script_Unload, DebugText, ExtraCheck
+  --Recruitment Center | S02M020 Sunday Schooled
+  {1278.211182, -30.515072, 48.850082, 135, "3D", 0, "AccessId.400552731062800593", "MissionList.-9223372027113497456", 0, "Base/Recruitment_Center.lua", 0, "Base/Recruitment_Center_Unload.lua", "Recruitment Center", "None"},
+
+  --HMP Studios | S03M010 Hack and Run
+  {1806.156738, -174.116302, 43.826488, 200, "3D", 0, "AccessId.-8783292377509136466", "MissionList.-9223372027755359100", 0, "Base/Movie_Studio.lua", 0, "Base/Movie_Studio_Unload.lua", "HMP Studios", "None"},
+
+  --Smart House | S04M040 Lord of the Wi-Fis
+  {1552.020752, 1294.847900, 156.008011, 120, "3D", 0, "AccessId.3119800881058798077", "MissionList.-9223372027348597470", 0, "Base/Smart_House.lua", 0, "Base/Smart_House_Unload.lua", "Smart House", "None"},
+
+  --Sutro Tower | S04M070 The Horizontal and the Vertical
+  {1287.834595, 1513.140869, 0, 150, "2D", 0, "AccessId.-918919641532703552", "MissionList.-9223372027348597467", 0, "Base/Sutro_Tower.lua", 0, "Base/Sutro_Tower_Unload.lua", "Sutro Tower", "COOP23"},
+  
+  --Nudleplex | S08M010 Alphabet Soup
+  {-741.340332, 3192.010742, 0, 200, "2D", 0, "AccessId.6837995451674551408", "MissionList.-9223372027755359095", 0, "Base/Nudle.lua", 0, "Base/Nudle_Unload.lua", "Nudle", "None"},
+
+  --Galilei | S13M020 Hangar On
+  {-1274.106445, 3084.789551, 0, 80, "2D", 0, "AccessId.-5507795284619382439", "MissionList.-9223372008331129284", 0, "Base/Galilei.lua", 0, "Base/Galilei_Unload.lua", "Galilei", "None"},
+  
+  --Thruss Penthouse | S14M060 Compromised Candidate
+  {5.521526, 263.492798, 0, 320, "2D", 0, "AccessId.-8797151881028452974", "MissionList.-9223372026898251315", 0, "Base/Thruss_Penthouse.lua", 0, "Base/Thruss_Penthouse_Unload.lua", "Thruss Penthouse", "None"}, --OG Distance 400
+
+  --Invite | S14M030 A Tempting !nvitation
+  {867.685669, 654.561768, 31.273584, 135, "3D", 0, "AccessId.-4872493306461832797", "MissionList.-9223372026898251318", 0, "Base/Invite.lua", 0, "Base/Invite_Unload.lua", "Invite", "None"},
+
+  --Tidis Repair Depot | S15M010 Drop The Baby
+  {-169.659973, 1451.067383, 15.439595, 170, "3D", 0, "AccessId.-6917642052469002552", "MissionList.9223372045954192528", 0, "Base/Bayview_Depot.lua", 0, "Base/Bayview_Depot_Unload.lua", "Tidis Repair Depot", "None"},
+
+  --Tidis Tech Office | S15M030 Robot Wars
+  {-255.703568, 2066.833984, 33.036186, 250, "3D", 0, "AccessId.-6840714460695686454", "MissionList.9223372046666368069", 0, "Base/Tech_Office.lua", 0, "Base/Tech_Office_Unload.lua", "Tidis Tech Office", "None"},
+  
+  --Triad House | --S16M020 Chinatown Shuffle
+  {962.752625, -130.686203, 33.151356, 100, "3D", 0, "AccessId.-9094023389616234888", "MissionList.-9223372027146120329", 0, "Base/Triad_House.lua", 0, "Base/Triad_House_Unload.lua", "Triad House", "COOP17"},
+
+  --Barge | S16M060 They're On A Boat!
+  {3144.547852, -1838.734863, 0, 900, "2D", 0, "AccessId.-4051857294236054077", "MissionList.9223372046563431291", 0, "Base/Barge.lua", 0, "Base/Barge_Unload.lua", "Barge", "None"},
+  
+  --End Server Farm | S17M010 Blow It Wide Open TEMP DISABLED
+  --{1035.204956, 2147.757080, 169.972641, 100, "3D", 0, "AccessId.4164850612856560562", "MissionList.-9223372027755359086", 0, "Base/End_Server_Farm.lua", 0, "Base/End_Server_Farm_Unload.lua", "End Server Farm", "None"},
+
+  --FBI Building | TEMP
+  --{-2105.112793, -991.276855, 0, 200, "2D", 0, "AccessId.5069914262654661413", "MissionList.0", 0, "Base/FBI_Building.lua", 0, "Base/FBI_Building_Unload.lua", "FBI Building", "None"},
+ 
+  --Intro Server Farm
+  --{-665.270752, -1367.831909, 0, 120, "2D", 0, "AccessId.7985034484667361027", "MissionList.-9223372027208890577", 0, "Base/IntroServerFarm.lua", 0, "Base/IntroServerFarm_Unload.lua", "Intro Server Farm", "None"},
+  
+  --Tezcas Underground Hideout | TEMP
+  --{-2184.824707, 11.981018, 0, 150, "2D", 0, "AccessId.-2417711318553525184", "MissionList.0", 0, "Base/Real_Dogfight.lua", 0, "Base/Real_Dogfight_Unload.lua", "Real Dogfight", "None"},
+
+
+  }
+  
+  --[[
+  Extract Data:
+  
+  X = [1]
+  Y = [2]
+  Z = [3]
+  Range = [4]
+  CheckType = [5]
+  Bool = [6]
+  AccessID = [7]
+  MissionList = [8]
+  Dummy_Load = [9]
+  Script_Load = [10]
+  Dummy_Unload = [11]
+  Script_Unload = [12]
+  DebugText = [13]
+  ExtraCheck = [14]
+ 
+  --]]
+  
+  --DLC
+  self.DLC2WKZEnabled = 0
+  self.DLC2KodaPrintEnabled = 0
+  self.DLC2CEOHouseEnabled = 0
+  
+  --Easter Eggs
+  self.NudleDesk1 = 0
+  self.NudleDesk2 = 0
+  
+  self.NotifyMPInteriors = 0
+  self.NotifyMPInteriors2 = 0
+  
+  self.RedZone_PrimeEight = 0
+  self.RedZone_Cyberdriver = 0
+  self.RedZone_KOM_Parking = 0
+ 
+  self[0] = cbox:CreateBox("Domino/System/Timer_v2.lua")
+  l0 = self[0]
+  l0._graph = self
+  l0.Out = DummyFunction
+  l0.Started = DummyFunction
+  l0.Stopped = DummyFunction
+  l0.Paused = DummyFunction
+  l0.Resumed = DummyFunction
+  l0.TimeElapsed = self.f_0_TimeElapsed
+  l0.LoopingEnded = DummyFunction
+  l0.GotTime = DummyFunction
+  self[66] = cbox:CreateBox("Domino/System/Timer_v2.lua")
+  l0 = self[66]
+  l0._graph = self
+  l0.Out = DummyFunction
+  l0.Started = DummyFunction
+  l0.Stopped = DummyFunction
+  l0.Paused = DummyFunction
+  l0.Resumed = DummyFunction
+  l0.TimeElapsed = self.ApplyNPCDeskProfiles
+  l0.LoopingEnded = DummyFunction
+  l0.GotTime = DummyFunction
+end
+function export:ShutDown()
+
+	--Block all map icons
+	BlockInteriorAccessID(false)
+	
+	--Unload all assets
+	for _,v in ipairs(self.InteriorTable_Base) do
+		if v[6] == 1 then
+		v[6] = 0
+		CDominoManager_GetInstance():RemoveDominoEntity(v[9]) --Deleting Unload Script
+		CDominoManager_GetInstance():RemoveDominoEntity(v[11]) --Deleting Unload Script
+		v[11] = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/"..v[12]) --Loading Unload Script
+		end
+	end
+	
+	
+	--Temp extra unloads
+	CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/dlc2/WKZ_Unload.lua")
+	CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/dlc2/CEO_House_Unload.lua")
+	CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/dlc2/KodaPrint_Unload.lua")
+	CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/_Redzone_Prime8Bunker_Unload.lua")
+	CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/_Redzone_Cyberdriver_Unload.lua")
+	
+	
+
+  for k, v in pairs(self) do
+    if type(v) == "table" and v.ShutDown ~= self.ShutDown and v ~= self._graph and v.ShutDown ~= nil then
+      v:ShutDown()
+    end
+  end
+end
+function export:In()
+  local l0
+  l0 = self[0]
+  l0.Seconds = 1.0
+  l0:Start()
+  print("INTERIORS - CORE: IN.")
+	
+	GiveAccessID("-5707413943795058292", true)
+	GiveAccessID("3231319094965683270", true)
+	GiveAccessID("-9094023389616234888", true)
+	GiveAccessID("-6840714460695686454", true)
+	GiveAccessID("-6917642052469002552", true)
+	GiveAccessID("-8797151881028452974", true)
+	GiveAccessID("-918919641532703552", true)
+	GiveAccessID("3119800881058798077", true)
+	GiveAccessID("400552731062800593", true)
+	GiveAccessID("-2417711318553525184", true)
+	GiveAccessID("6837995451674551408", true)
+	GiveAccessID("7551199927731666191", true)
+	GiveAccessID("-8783292377509136466", true)
+	GiveAccessID("-4872493306461832797", true)
+	GiveAccessID("7985034484667361027", true)
+	GiveAccessID("6056080837625943", true)
+	GiveAccessID("-5507795284619382439", true)
+	GiveAccessID("5069914262654661413", true)
+	GiveAccessID("4164850612856560562", true)
+	GiveAccessID("5670735154998349208", true)
+	GiveAccessID("8567813487497293696", true)
+	GiveAccessID("-3853638522593840979", true)
+	GiveAccessID("2761843501853278658", true)
+	GiveAccessID("-6826961238691932043", true)
+	GiveAccessID("-7412065034387608211", true)
+	GiveAccessID("100449191811171946", true)
+	GiveAccessID("24367532627243905", true)
+	GiveAccessID("-7986509219046382607", true)
+	GiveAccessID("-2214809758982414431", true)
+	GiveAccessID("-4051857294236054077", true)
+	GiveAccessID("-722142923210833631", true)
+	
+	GiveAccessID("13052176758002895899", true) --Locked Sutro Tower
+	GiveAccessID("11622895547085726563", true) --Locked TriadHouse
+	
+	BlockInteriorAccessID(false) --Block all just incase
+	
+	--DEBUG
+	--[[
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.-5707413943795058292")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.3231319094965683270")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.-9094023389616234888")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.-6840714460695686454")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.-6917642052469002552")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.-8797151881028452974")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.-918919641532703552")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.3119800881058798077")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.400552731062800593")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.-2417711318553525184")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.6837995451674551408")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.7551199927731666191")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.-8783292377509136466")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.-4872493306461832797")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.7985034484667361027")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.7071141995524798600")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.6056080837625943")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.-5507795284619382439")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.5069914262654661413")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.4164850612856560562")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.5670735154998349208")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.8567813487497293696")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.-3853638522593840979")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.2761843501853278658")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.-6826961238691932043")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.-7412065034387608211")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.100449191811171946")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.24367532627243905")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.-7986509219046382607")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.-2214809758982414431")
+	UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.-4051857294236054077")
+	]]
+	
+	Globals.FREEROAM.NearInterior = 0
+
+
+end
+
+function export:f_0_TimeElapsed()
+  local l0
+  self = self._graph
+  --print("INTERIORS - CORE: TIMER ELAPSED")
+  l0 = self[0]
+  l0.Seconds = 1.0 --2.0 is good but experiment with lower values
+  l0:Start()
+  
+  --[[
+  if Globals.FREEROAM.OnlineMode == 1 then
+	  if PlayerInteriorCheck() == 1 then --MP Interiors Enabled
+		  if Globals.FREEROAM.MPSession_EnableInteriorsNotify == 0 then
+		  Globals.FREEROAM.MPSession_EnableInteriorsNotify = 1
+		  MessageLoc("Items.13189592725745151660")
+		  end
+	  else
+		  if Globals.FREEROAM.MPSession_EnableInteriorsNotify2 == 0 then --MP interiors Disabled
+		  Globals.FREEROAM.MPSession_EnableInteriorsNotify2 = 1
+		  MessageLoc("Items.11897628005279711434")
+		  end
+	  end
+  else
+  Globals.FREEROAM.MPSession_EnableInteriorsNotify = 0
+  Globals.FREEROAM.MPSession_EnableInteriorsNotify2 = 0
+  end]]
+  
+  --AddStanceControlHelper("20000432", "Normal", 2) --TEMP
+  --Interiors
+  --if Globals.FREEROAM.Interiors_Enabled == 1 then
+  --if Globals.FREEROAM.MPSession_EnableInteriors = 1 then
+  if Globals.FREEROAM.OnlineMode == 0 or Globals.FREEROAM.OnlineMode == 1 then --TEMP???
+  --if PlayerInteriorCheck() == 1 then
+  if (isPlayerInCOOPMission() == false) then
+  
+  --NEW Interior code
+  for _,v in ipairs(self.InteriorTable_Base) do
+	  if IsMissionPlayed(v[8]) == 1 and Extra_Interior_Check(v[14]) == 1 and (HouseAccess == nil or HouseAccess(v[13]) == 1) then --Check if MissionList is played and extra check passed true (used for two coop mission locations - sutro and triad)
+	  UnblockAccessId(GetLocalPlayerEntityId(), v[7]) --Unblock AccessID
+		  if Distance_Check(v[5], v[1], v[2], v[3]) < v[4] then --Select CheckType (2D or 3D), Check X Y Z
+			  if v[6] == 0 then
+			  v[6] = 1 --Check if Bool is set to false, then set to true
+			  DebugText("Entered "..v[13].." Area") --Display debug print about entering the area
+			  CDominoManager_GetInstance():RemoveDominoEntity(v[9]) --Deleting Load Script
+		      v[9] = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/"..v[10]) --Loading Load Script
+			  Globals.FREEROAM.NearInterior = 1
+			  end
+		  else
+			  if v[6] == 1 then
+			  v[6] = 0 --Check if Bool is set to true, then set to false
+			  DebugText("Exitted "..v[13].." Area") --Display debug print about leaving the area
+			  CDominoManager_GetInstance():RemoveDominoEntity(v[11]) --Deleting Unload Script
+		      v[11] = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/"..v[12]) --Loading Unload Script
+			  Globals.FREEROAM.NearInterior = 0
+			  end
+		  end
+	  end
+  
+	  --Toggle unavailable map icons
+	  if IsMissionPlayed(v[8]) == 1 then
+	  
+		  if v[14] == "COOP17" and Globals.FREEROAM.Coop17_Activation == 1 then --Triad House
+		  SetAccessIDBlocked("11622895547085726563", false)
+		  else
+		  SetAccessIDBlocked("11622895547085726563", true)
+		  end
+		  
+		  if v[14] == "COOP23" and Globals.FREEROAM.Coop23_Activation == 1 then --Sutro Tower
+		  SetAccessIDBlocked("13052176758002895899", false)
+		  else
+		  SetAccessIDBlocked("13052176758002895899", true)
+		  end
+		  
+	  end
+  
+  end
+  
+  --Nudleplex
+  if IsMissionPlayed("MissionList.-9223372027755359095") == 1 then --S08M010 Alphabet Soup
+	  
+	  if Distance_3D(-688.255554, 3200.875488, 20.006306) < 45 then
+		  if self.NudleDesk1 == 0 then
+		  self.NudleDesk1 = 1
+		  self.NudleDeskProfile1 = SpawnEntityFromArchetype("{472354CC-B63B-11EF-9CD2-0242AC120002}", -685.883057, 3196.353516, 21.018703, 0.000000, 0.000000, 0.000000)
+		  self.NudleDeskProfile2 = SpawnEntityFromArchetype("{472354CC-B63B-11EF-9CD2-0242AC120002}", -682.083984, 3198.455566, 21.018703, 0.000000, 0.000000, 0.000000)
+		  self.NudleDeskProfile3 = SpawnEntityFromArchetype("{472354CC-B63B-11EF-9CD2-0242AC120002}", -681.821533, 3205.858887, 21.018703, 0.000000, 0.000000, 0.000000)
+		  self.NudleDeskProfile4 = SpawnEntityFromArchetype("{472354CC-B63B-11EF-9CD2-0242AC120002}", -687.555664, 3197.181641, 21.018703, 0.000000, 0.000000, 0.000000)
+		  self.NudleDeskProfile5 = SpawnEntityFromArchetype("{472354CC-B63B-11EF-9CD2-0242AC120002}", -690.976074, 3190.294922, 21.018703, 0.000000, 0.000000, 0.000000)
+		  self.NudleDeskProfile6 = SpawnEntityFromArchetype("{472354CC-B63B-11EF-9CD2-0242AC120002}", -696.828247, 3194.424805, 21.018703, 0.000000, 0.000000, 0.000000)
+		  self.NudleDeskProfile7 = SpawnEntityFromArchetype("{472354CC-B63B-11EF-9CD2-0242AC120002}", -693.571167, 3198.535156, 21.018703, 0.000000, 0.000000, 0.000000)
+		  self.NudleDeskProfile8 = SpawnEntityFromArchetype("{472354CC-B63B-11EF-9CD2-0242AC120002}", -692.524658, 3200.951660, 21.018703, 0.000000, 0.000000, 0.000000)
+		  self.NudleDeskProfile9 = SpawnEntityFromArchetype("{472354CC-B63B-11EF-9CD2-0242AC120002}", -687.057434, 3194.756104, 21.018703, 0.000000, 0.000000, 0.000000)
+		  self.NudleDeskProfile10 = SpawnEntityFromArchetype("{472354CC-B63B-11EF-9CD2-0242AC120002}", -689.321228, 3189.413330, 21.018703, 0.000000, 0.000000, 0.000000)
+		  self.NudleDeskProfile11 = SpawnEntityFromArchetype("{472354CC-B63B-11EF-9CD2-0242AC120002}", -688.471008, 3195.812256, 21.018703, 0.000000, 0.000000, 0.000000)
+		  self.NudleDeskProfile12 = SpawnEntityFromArchetype("{472354CC-B63B-11EF-9CD2-0242AC120002}", -687.748230, 3222.387451, 21.018703, 0.000000, 0.000000, 0.000000)
+		  self.NudleDeskProfile13 = SpawnEntityFromArchetype("{472354CC-B63B-11EF-9CD2-0242AC120002}", -685.879333, 3225.003662, 21.018703, 0.000000, 0.000000, 0.000000)
+		  self.NudleDeskProfile14 = SpawnEntityFromArchetype("{472354CC-B63B-11EF-9CD2-0242AC120002}", -689.211975, 3226.638428, 21.018703, 0.000000, 0.000000, 0.000000)
+		  --NudleDeskProfile15 = SpawnEntityFromArchetype("{472354CC-B63B-11EF-9CD2-0242AC120002}", -694.698303, 3231.641846, 21.018703, 0.000000, 0.000000, 0.000000)
+		  
+		  l0 = self[66]
+		  l0.Seconds = 1.0
+		  l0:Start()
+		  end
+	  else
+		  if self.NudleDesk1 == 1 then
+		  self.NudleDesk1 = 0
+		  RemoveEntity(self.NudleDeskProfile1)
+		  RemoveEntity(self.NudleDeskProfile2)
+		  RemoveEntity(self.NudleDeskProfile3)
+		  RemoveEntity(self.NudleDeskProfile4)
+		  RemoveEntity(self.NudleDeskProfile5)
+		  RemoveEntity(self.NudleDeskProfile6)
+		  RemoveEntity(self.NudleDeskProfile7)
+		  RemoveEntity(self.NudleDeskProfile8)
+		  RemoveEntity(self.NudleDeskProfile9)
+		  RemoveEntity(self.NudleDeskProfile10)
+		  RemoveEntity(self.NudleDeskProfile11)
+		  RemoveEntity(self.NudleDeskProfile12)
+		  RemoveEntity(self.NudleDeskProfile13)
+		  RemoveEntity(self.NudleDeskProfile14)	
+		  end	  
+	  end
+	  
+  end
+  
+  --DLC2
+  
+  --WKZ Station
+  if checkInteriorDLC2("MissionList.-9223372000673178673") == 1 then --S23M040 Biometric Heist
+	  UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.-3853638522593840979") --Unblock AccessID
+	  if Distance_3D(343.859497, -686.899902, 16.688076) < 120 then
+		  if self.DLC2WKZEnabled == 0 then
+		  self.DLC2WKZEnabled = 1
+		  DebugText("Entered WKZ Station Area")
+		  CDominoManager_GetInstance():RemoveDominoEntity(INTERIOR_DLC2WKZ)
+		  INTERIOR_DLC2WKZ = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/dlc2/WKZ.lua")
+		  Globals.FREEROAM.NearInterior = 1
+		  end
+	  else
+		  if self.DLC2WKZEnabled == 1 then
+		  self.DLC2WKZEnabled = 0
+		  DebugText("Exitted WKZ Station Area")
+		  CDominoManager_GetInstance():RemoveDominoEntity(INTERIOR_DLC2WKZ)
+		  INTERIOR_DLC2WKZ = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/dlc2/WKZ_Unload.lua")
+		  Globals.FREEROAM.NearInterior = 0
+		  end
+	  end
+  end
+  
+  --CEO House
+  if Globals.FREEROAM.CEOHouseOverride == 0 then
+	  if checkInteriorDLC2("MissionList.-9223372000673178674") == 1 and (HouseAccess == nil or HouseAccess("CEO House") == 1) then --S23M030 Home Investigation
+		  UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.100449191811171946") --Unblock AccessID
+		  if Distance_3D(1479.131958, 1485.120850, 137.757599) < 120 then
+			  if self.DLC2CEOHouseEnabled == 0 then
+			  self.DLC2CEOHouseEnabled = 1
+			  DebugText("Entered Ceo House Area")
+			  CDominoManager_GetInstance():RemoveDominoEntity(INTERIOR_DLC2CEOHOUSE)
+			  INTERIOR_DLC2CEOHOUSE = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/dlc2/CEO_House.lua")
+			  Globals.FREEROAM.NearInterior = 1
+			  end
+		  else
+			  if self.DLC2CEOHouseEnabled == 1 then
+			  self.DLC2CEOHouseEnabled = 0
+			  DebugText("Exitted Ceo House Area")
+			  CDominoManager_GetInstance():RemoveDominoEntity(INTERIOR_DLC2CEOHOUSE)
+			  INTERIOR_DLC2CEOHOUSE = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/dlc2/CEO_House_Unload.lua")
+			  Globals.FREEROAM.NearInterior = 0
+			  end
+		  end
+	  end
+  end
+  
+  --Kodaprint
+  if checkInteriorDLC2("MissionList.-9223371997723630139") == 1 then --S23M025 Open Source Release
+	  UnblockAccessId(GetLocalPlayerEntityId(), "AccessId.-7412065034387608211") --Unblock AccessID
+	  if Distance_3D(-959.885315, 2960.610352, 16.080198) < 120 then
+		  if self.DLC2KodaPrintEnabled == 0 then
+		  self.DLC2KodaPrintEnabled = 1
+		  DebugText("Entered Kodaprint Area")
+		  CDominoManager_GetInstance():RemoveDominoEntity(INTERIOR_DLC2KODAPRINT)
+		  INTERIOR_DLC2KODAPRINT = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/dlc2/KodaPrint.lua")
+		  Globals.FREEROAM.NearInterior = 1
+		  end
+	  else
+		  if self.DLC2KodaPrintEnabled == 1 then
+		  self.DLC2KodaPrintEnabled = 0
+		  DebugText("Exitted Kodaprint Area")
+		  CDominoManager_GetInstance():RemoveDominoEntity(INTERIOR_DLC2KODAPRINT)
+		  INTERIOR_DLC2KODAPRINT = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/dlc2/KodaPrint_Unload.lua")
+		  Globals.FREEROAM.NearInterior = 0
+		  end
+	  end
+  end
+  
+  --Redzones
+	
+  if GetNumberOfPlayers() == 1 then --SP Only
+  --Prime Eight Redzone
+	  if IsMissionPlayed("MissionList.9223372046697134981") ~= 1 then --Before S12M060 Bunker Bust
+		  if Distance_3D(1335.295898, -2654.587891, 37.432270) < 80 then
+			  if self.RedZone_PrimeEight == 0 then
+			  self.RedZone_PrimeEight = 1
+			  DebugText("Entered Prime Eight Bunker Area")
+			  CDominoManager_GetInstance():RemoveDominoEntity(INTERIOR_P8BUNKER)
+			  INTERIOR_P8BUNKER = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/_Redzone_Prime8Bunker.lua")
+			  Globals.FREEROAM.NearInterior = 1
+			  end
+		  else
+			  if self.RedZone_PrimeEight == 1 then
+			  self.RedZone_PrimeEight = 0
+			  DebugText("Exitted Prime Eight Bunker Area")
+			  CDominoManager_GetInstance():RemoveDominoEntity(INTERIOR_P8BUNKER)
+			  INTERIOR_P8BUNKER = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/_Redzone_Prime8Bunker_Unload.lua")
+			  Globals.FREEROAM.NearInterior = 0
+			  end
+		  end
+	  end
+	  
+	  if IsMissionPlayed("MissionList.9223372046500661037") == 1 then --After S03M020 Get Smart Car
+		  if Distance_3D(-269.156982, 786.445923, 14.689168) < 80 then
+			  if self.RedZone_Cyberdriver == 0 then
+			  self.RedZone_Cyberdriver = 1
+			  DebugText("Entered Cyberdriver Area")
+			  CDominoManager_GetInstance():RemoveDominoEntity(INTERIOR_CYBERDRIVER)
+			  INTERIOR_CYBERDRIVER = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/_Redzone_Cyberdriver.lua")
+			  Globals.FREEROAM.NearInterior = 1
+			  end
+		  else
+			  if self.RedZone_Cyberdriver == 1 then
+			  self.RedZone_Cyberdriver = 0
+			  DebugText("Exitted Cyberdriver Area")
+			  CDominoManager_GetInstance():RemoveDominoEntity(INTERIOR_CYBERDRIVER)
+			  INTERIOR_CYBERDRIVER = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/_Redzone_Cyberdriver_Unload.lua")
+			  Globals.FREEROAM.NearInterior = 0
+			  end
+		  end
+	  end
+	  
+		  --KOM Parking
+		  if Distance_3D(1884.759033, 861.042969, 39.619148) < 80 then
+			  if self.RedZone_KOM_Parking == 0 then
+			  self.RedZone_KOM_Parking = 1
+			  DebugText("Entered KOM Parking Area")
+			  CDominoManager_GetInstance():RemoveDominoEntity(INTERIOR_KOMPARKING)
+			  INTERIOR_KOMPARKING = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/_Redzone_KOM_Parking.lua")
+			  Globals.FREEROAM.NearInterior = 1
+			  end
+		  else
+			  if self.RedZone_KOM_Parking == 1 then
+			  self.RedZone_KOM_Parking = 0
+			  DebugText("Exitted KOM Parking Area")
+			  CDominoManager_GetInstance():RemoveDominoEntity(INTERIOR_KOMPARKING)
+			  INTERIOR_KOMPARKING = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/_Redzone_KOM_Parking_Unload.lua")
+			  Globals.FREEROAM.NearInterior = 0
+			  end
+		  end
+	  
+  end
+  
+  end
+  
+  else --Interiors not enabled
+  
+	  --[[
+	  if GetNumberOfPlayers() > 1 then --MP
+	  --Terminate Script
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.-5707413943795058292")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.3231319094965683270")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.-9094023389616234888")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.-6840714460695686454")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.-6917642052469002552")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.-8797151881028452974")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.-918919641532703552")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.3119800881058798077")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.400552731062800593")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.-2417711318553525184")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.6837995451674551408")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.7551199927731666191")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.-8783292377509136466")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.-4872493306461832797")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.7985034484667361027")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.6056080837625943")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.-5507795284619382439")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.5069914262654661413")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.4164850612856560562")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.5670735154998349208")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.8567813487497293696")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.-3853638522593840979")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.2761843501853278658")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.-6826961238691932043")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.-7412065034387608211")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.100449191811171946")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.24367532627243905")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.-7986509219046382607")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.-2214809758982414431")
+		BlockAccessId(GetLocalPlayerEntityId(), "AccessId.-4051857294236054077")
+		--Unload all
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/Movie_Studio_Unload.lua")
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/Thruss_Penthouse_Unload.lua")
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/Sutro_Tower_Unload.lua")
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/Nudle_Unload.lua")
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/Galilei_Unload.lua")
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/Triad_House_Unload.lua")
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/Barge_Unload.lua")
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/Smart_House_Unload.lua")
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/dlc2/WKZ_Unload.lua")
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/dlc2/CEO_House_Unload.lua")
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/dlc2/KodaPrint_Unload.lua")
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/Recruitment_Center_Unload.lua")
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/Invite_Unload.lua")
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/Bayview_Depot_Unload.lua")
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/Tech_Office_Unload.lua")
+		CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/Interiors/Base/_Redzone_Prime8Bunker_Unload.lua")
+	  end
+	  ]]
+  
+  end
+  
+  --Code for teleporting player to location when unavailable maybe?
+
+end
+
+function export:ApplyNPCDeskProfiles()
+  local l0
+  self = self._graph
+  SetProfilerInfoId(self.NudleDeskProfile1, "4294981330")
+  SetProfilerInfoId(self.NudleDeskProfile2, "4294981334")
+  SetProfilerInfoId(self.NudleDeskProfile3, "4294981338")
+  SetProfilerInfoId(self.NudleDeskProfile4, "4294981342")
+  SetProfilerInfoId(self.NudleDeskProfile5, "4294981346")
+  SetProfilerInfoId(self.NudleDeskProfile6, "4294981350")
+  SetProfilerInfoId(self.NudleDeskProfile7, "4294981354")
+  SetProfilerInfoId(self.NudleDeskProfile8, "4294981358")
+  SetProfilerInfoId(self.NudleDeskProfile9, "4294981362")
+  SetProfilerInfoId(self.NudleDeskProfile10, "4294981366")
+  SetProfilerInfoId(self.NudleDeskProfile11, "4294981370")
+  SetProfilerInfoId(self.NudleDeskProfile12, "4294981374")
+  SetProfilerInfoId(self.NudleDeskProfile13, "4294981378")
+  SetProfilerInfoId(self.NudleDeskProfile14, "4294981382")
+end
+
+BlockInteriorAccessID = function(printbool)
+    printbool = not printbool
+	SetAccessIDBlocked("-5707413943795058292", true, printbool)
+	SetAccessIDBlocked("3231319094965683270", true, printbool)
+	SetAccessIDBlocked("-9094023389616234888", true, printbool)
+	SetAccessIDBlocked("-6840714460695686454", true, printbool)
+	SetAccessIDBlocked("-6917642052469002552", true, printbool)
+	SetAccessIDBlocked("-8797151881028452974", true, printbool)
+	SetAccessIDBlocked("-918919641532703552", true, printbool)
+	SetAccessIDBlocked("3119800881058798077", true, printbool)
+	SetAccessIDBlocked("400552731062800593", true, printbool)
+	SetAccessIDBlocked("-2417711318553525184", true, printbool)
+	SetAccessIDBlocked("6837995451674551408", true, printbool)
+	SetAccessIDBlocked("7551199927731666191", true, printbool)
+	SetAccessIDBlocked("-8783292377509136466", true, printbool)
+	SetAccessIDBlocked("-4872493306461832797", true, printbool)
+	SetAccessIDBlocked("7985034484667361027", true, printbool)
+	SetAccessIDBlocked("6056080837625943", true, printbool)
+	SetAccessIDBlocked("-5507795284619382439", true, printbool)
+	SetAccessIDBlocked("5069914262654661413", true, printbool)
+	SetAccessIDBlocked("4164850612856560562", true, printbool)
+	SetAccessIDBlocked("5670735154998349208", true, printbool)
+	SetAccessIDBlocked("8567813487497293696", true, printbool)
+	SetAccessIDBlocked("-3853638522593840979", true, printbool)
+	SetAccessIDBlocked("2761843501853278658", true, printbool)
+	SetAccessIDBlocked("-6826961238691932043", true, printbool)
+	SetAccessIDBlocked("-7412065034387608211", true, printbool)
+	SetAccessIDBlocked("100449191811171946", true, printbool)
+	SetAccessIDBlocked("24367532627243905", true, printbool)
+	SetAccessIDBlocked("-7986509219046382607", true, printbool)
+	SetAccessIDBlocked("-2214809758982414431", true, printbool)
+	SetAccessIDBlocked("-4051857294236054077", true, printbool)
+	SetAccessIDBlocked("-722142923210833631", true, printbool)
+	
+	SetAccessIDBlocked("11622895547085726563", true, printbool)
+	SetAccessIDBlocked("13052176758002895899", true, printbool)
+	
+end
+
+_compilerVersion = 4

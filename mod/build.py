@@ -73,7 +73,52 @@ def addon_underwater(get, put):
     put(INPUT_XML_HASH, xml)
 
 
-ADDONS = [addon_underwater]
+def addon_houses(get, put):
+    d = os.path.join(HERE, "houses")
+    put("domino\\freeroam\\houses.lua", crlf(open(os.path.join(d, "houses.lua")).read()))
+
+    boot = get(BOOTSTRAP)
+    anchor = b'  SCRIPT_FOCUSC = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/focus_controller.lua")\r\n'
+    boot = replace_once(boot, anchor, anchor + crlf(
+        "  \n"
+        "  --BUYABLE HOUSES ADD-ON\n"
+        "  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_HOUSES)\n"
+        '  SCRIPT_HOUSES = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/houses.lua")\n'
+    ), "bootstrap (houses)")
+    put(BOOTSTRAP, boot)
+
+    # lock house interiors until bought
+    core_name = "domino\\freeroam\\interiors\\interiors_core.lua"
+    core = get(core_name)
+    core = replace_once(core,
+        b'if IsMissionPlayed(v[8]) == 1 and Extra_Interior_Check(v[14]) == 1 then',
+        b'if IsMissionPlayed(v[8]) == 1 and Extra_Interior_Check(v[14]) == 1 and (HouseAccess == nil or HouseAccess(v[13]) == 1) then',
+        "interiors_core base table")
+    core = replace_once(core,
+        b'if checkInteriorDLC2("MissionList.-9223372000673178674") == 1 then',
+        b'if checkInteriorDLC2("MissionList.-9223372000673178674") == 1 and (HouseAccess == nil or HouseAccess("CEO House") == 1) then',
+        "interiors_core CEO house")
+    put(core_name, core)
+
+    xml = get(INPUT_XML_HASH)
+    sys_anchor = b'        <!--UNDERWATER SWIM ADD-ON: dive key-->\r\n'
+    xml = replace_once(xml, sys_anchor, crlf(
+        "        <!--BUYABLE HOUSES ADD-ON-->\n"
+        '        <Binding input="kb:h" action="click" signal="house_action" additive="1"/>\n'
+        '        <Binding input="kb:h" action="hold" signal="house_gohome" additive="1"/>\n'
+        '        <Binding signal="house_action">\n'
+        '            <Input input="pad:left_shoulder" action="press"/>\n'
+        '            <Input input="pad:left" action="press"/>\n'
+        '        </Binding>\n'
+        '        <Binding signal="house_gohome">\n'
+        '            <Input input="pad:left_shoulder" action="press"/>\n'
+        '            <Input input="pad:right" action="press"/>\n'
+        '        </Binding>\n'
+        "\n") + sys_anchor, "input system map (houses)")
+    put(INPUT_XML_HASH, xml)
+
+
+ADDONS = [addon_underwater, addon_houses]
 
 
 # ---------------------------------------------------------------- build

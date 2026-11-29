@@ -1,4 +1,4 @@
-UNDERWATER SWIM ADD-ON for Watch Dogs 2 Extended - install
+WD2 EXTENDED ADD-ONS (underwater swimming + buyable houses) - install
 ==========================================================
 
 You need: your ORIGINAL WD2 Extended patch3.fat + patch3.dat, and the two
@@ -16,9 +16,24 @@ files in this folder: patch3.fat and addon.bin.
 
 Undo: delete patch3.dat and patch3.fat, rename the _original files back.
 
-CONTROLS
+UNDERWATER CONTROLS
   Keyboard:  B = dive / surface   W A S D = swim   mouse = steer
              Space = up   C or Left Ctrl = down   hold Left Shift = fast
   Gamepad:   hold R3 = dive / surface   left stick = swim   right stick = steer
              RB = up   LB = down   hold L3 = fast
   Swimming back up to the surface, or running out of air, ends the dive.
+
+BUYABLE HOUSES
+  Smart House $150,000, Thruss Penthouse $240,000, CEO House $300,000 (Human Conditions DLC).
+  Each house goes on sale once you've played its story mission, and stays locked until bought.
+  Keyboard:  tap H at a house = buy it / set your spawn point there
+             hold H anywhere  = travel home
+  Gamepad:   LB + D-pad Left  = buy / set spawn point
+             LB + D-pad Right = travel home
+  Ownership is saved in WD2_Houses.txt next to WD2E_Config.txt. Delete it to reset.
+  Get out of any vehicle before travelling home.
+
+TURNING THINGS OFF
+  Add to WD2E_Config.txt:
+      Globals.FREEROAM.Underwater_Enabled = 0
+      Globals.FREEROAM.Houses_Enabled = 0
