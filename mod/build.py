@@ -118,7 +118,33 @@ def addon_houses(get, put):
     put(INPUT_XML_HASH, xml)
 
 
-ADDONS = [addon_underwater, addon_houses]
+def addon_cctv(get, put):
+    d = os.path.join(HERE, "cctv")
+    put("domino\\freeroam\\cctv.lua", crlf(open(os.path.join(d, "cctv.lua")).read()))
+
+    boot = get(BOOTSTRAP)
+    anchor = b'  SCRIPT_FOCUSC = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/focus_controller.lua")\r\n'
+    boot = replace_once(boot, anchor, anchor + crlf(
+        "  \n"
+        "  --CCTV POLICE ADD-ON\n"
+        "  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_CCTV)\n"
+        '  SCRIPT_CCTV = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/cctv.lua")\n'
+    ), "bootstrap (cctv)")
+    put(BOOTSTRAP, boot)
+
+    xml = get(INPUT_XML_HASH)
+    sys_anchor = b'        <!--UNDERWATER SWIM ADD-ON: dive key-->\r\n'
+    xml = replace_once(xml, sys_anchor, crlf(
+        "        <!--CCTV POLICE ADD-ON: debug scan-->\n"
+        '        <Binding signal="cctv_debug">\n'
+        '            <Input input="kb:insert" action="press"/>\n'
+        '            <Input input="kb:c" action="press"/>\n'
+        '        </Binding>\n'
+        "\n") + sys_anchor, "input system map (cctv)")
+    put(INPUT_XML_HASH, xml)
+
+
+ADDONS = [addon_underwater, addon_houses, addon_cctv]
 
 
 # ---------------------------------------------------------------- build

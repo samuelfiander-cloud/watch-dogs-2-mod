@@ -82,6 +82,35 @@ Globals.FREEROAM.Houses_Price_ThrussPenthouse = 240000
 Globals.FREEROAM.Houses_Price_CEOHouse = 300000
 ```
 
+## Add-on: CCTV police (needs Nomad Scripthook)
+
+Security cameras that see you kill a civilian, down/kill a cop or assault someone send the
+footage to SFPD after `CCTV_UploadTime` seconds; destroy the camera first to stop it. Police are
+then dispatched to the scene: if you're within `CCTV_FindRadius` when they arrive they chase you,
+otherwise they patrol `CCTV_PatrolRadius` for a while and forget. Unmasked crimes identify you
+(`CCTV_IdentifiedTime`), and while identified any camera that sees your face calls the police.
+Masked crimes report a masked suspect; being seen unmasked near the scene identifies you.
+
+Cameras are found by entity name (`CCTV_CameraNames`) and see you inside a view cone
+(`CCTV_ViewCone`); there is no wall/line-of-sight check. **Insert + C** shows a debug readout.
+
+```lua
+Globals.FREEROAM.CCTV_Enabled = 1
+Globals.FREEROAM.CCTV_CameraRange = 35
+Globals.FREEROAM.CCTV_ViewCone = 140            -- 0 = cameras see all around
+Globals.FREEROAM.CCTV_YawOffset = 0
+Globals.FREEROAM.CCTV_CameraNames = { "securitycamera", "cctv" }
+Globals.FREEROAM.CCTV_UploadTime = 6
+Globals.FREEROAM.CCTV_FindRadius = 60
+Globals.FREEROAM.CCTV_PatrolRadius = 120
+Globals.FREEROAM.CCTV_ResponseMultiplier = 1.0
+Globals.FREEROAM.CCTV_IdentifiedTime = 300
+Globals.FREEROAM.CCTV_LinkRadius = 150
+Globals.FREEROAM.CCTV_SightingCooldown = 90
+Globals.FREEROAM.CCTV_AutoMaskCounts = 1        -- WD2E "automatic" mask counts as masked during crimes
+Globals.FREEROAM.CCTV_InMissions = 0
+```
+
 ### Rebuilding
 ```
 python mod/build.py patch3_original.fat patch3_original.dat build
@@ -91,4 +120,5 @@ Checks (need Python + `pip install lupa`, or any LuaJIT):
 python mod/tests/verify_build.py patch3_original.fat patch3_original.dat build
 luajit mod/tests/test_underwater.lua mod/underwater/underwater_swim.lua
 luajit mod/tests/test_houses.lua mod/houses/houses.lua   # run from an empty folder
+luajit mod/tests/test_cctv.lua mod/cctv/cctv.lua
 ```

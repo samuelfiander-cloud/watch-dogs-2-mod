@@ -1,4 +1,4 @@
-WD2 EXTENDED ADD-ONS (underwater swimming + buyable houses) - install
+WD2 EXTENDED ADD-ONS (underwater swimming + buyable houses + CCTV police) - install
 ==========================================================
 
 You need: your ORIGINAL WD2 Extended patch3.fat + patch3.dat, and the two
@@ -33,7 +33,23 @@ BUYABLE HOUSES
   Ownership is saved in WD2_Houses.txt next to WD2E_Config.txt. Delete it to reset.
   Get out of any vehicle before travelling home.
 
+CCTV POLICE  (needs Nomad Scripthook R185, same as WD2E's own scripthook features)
+  Security cameras report crimes they SEE you commit: killing civilians,
+  downing/killing cops, and assault/takedowns.
+  - You get 6 seconds to destroy the camera before the footage reaches SFPD.
+  - Police are sent to the scene. Still there when they arrive = they come after you.
+    Gone = they patrol the area for a while and then forget.
+  - Unmasked crime: they know your face. For 5 minutes any camera that sees you
+    sends police to where you are.
+  - Masked crime: they hunt a "masked suspect". Patrols go after you if you're masked.
+    If a camera sees your face near the scene, you're identified.
+  - Out of a camera's view = not reported.
+  Insert + C = debug: how many cameras are near you and whether they can see you.
+  Please try this first and tell me what it says - camera detection is the part
+  I couldn't check without the game.
+
 TURNING THINGS OFF
   Add to WD2E_Config.txt:
       Globals.FREEROAM.Underwater_Enabled = 0
       Globals.FREEROAM.Houses_Enabled = 0
+      Globals.FREEROAM.CCTV_Enabled = 0
