@@ -6,7 +6,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tools"))
 from wd2fat import read_fat, name_hash
 
 fat0, dat0, out = sys.argv[1:4]
-_, old = read_fat(fat0); _, new = read_fat(os.path.join(out, "patch3.fat"))
+_, old = read_fat(fat0); _, new = read_fat(os.path.join(out, "addon.fat"))
 o = {e["hash"]: e for e in old}; n = {e["hash"]: e for e in new}
 base = os.path.getsize(dat0)
 d0 = open(dat0, "rb"); add = open(os.path.join(out, "addon.bin"), "rb").read()

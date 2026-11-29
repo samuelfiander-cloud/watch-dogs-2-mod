@@ -1,20 +1,24 @@
 WD2 EXTENDED ADD-ONS (underwater, houses, CCTV police, GTA HUD) - install
 ==========================================================
 
-You need: your ORIGINAL WD2 Extended patch3.fat + patch3.dat, and the two
-files in this folder: patch3.fat and addon.bin.
+You need: your ORIGINAL WD2 Extended patch3.dat + patch3.fat (already in your game).
 
-1. Open the folder in your game where WD2E's patch3.dat / patch3.fat are.
-2. BACK UP: rename
-      patch3.dat  ->  patch3_original.dat
-      patch3.fat  ->  patch3_original.fat
-3. Copy this folder's patch3.fat and addon.bin into that game folder.
-4. Click the folder's address bar, type  cmd  and press Enter. In the black window run:
+EASY WAY
+1. Unzip addon.bin, addon.fat, install.bat and uninstall.bat into the game folder
+   where WD2 Extended's patch3.dat is.
+2. Double-click install.bat. First time it renames your originals to
+   patch3_original.dat / patch3_original.fat and keeps them safe.
+3. Start the game.
+New version from me later: unzip the new files over the old ones, run install.bat again.
+Undo everything: double-click uninstall.bat.
+
+MANUAL WAY
+1. Rename patch3.dat -> patch3_original.dat and patch3.fat -> patch3_original.fat
+2. Put addon.fat and addon.bin in that folder.
+3. Type cmd in the folder's address bar, press Enter, run:
+      copy /y addon.fat patch3.fat
       copy /b patch3_original.dat + addon.bin patch3.dat
-   (takes a few seconds, makes a new 1.1 GB patch3.dat)
-5. Start the game.
-
-Undo: delete patch3.dat and patch3.fat, rename the _original files back.
+4. Start the game.
 
 UNDERWATER CONTROLS
   Keyboard:  B = dive / surface   W A S D = swim   mouse = steer

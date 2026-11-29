@@ -6,9 +6,11 @@
 Always point it at the ORIGINAL (unmodded) WD2 Extended patch3 files.
 
 Output (default, fast):
-    patch3.fat      new index
+    addon.fat       new index   (installed as patch3.fat)
     addon.bin       new data to append to the original patch3.dat
-    then on Windows:   copy /b patch3_original.dat + addon.bin patch3.dat
+    then on Windows run install.bat, or:
+        copy /y addon.fat patch3.fat
+        copy /b patch3_original.dat + addon.bin patch3.dat
 With --full it also writes a complete patch3.dat (1.1 GB) instead.
 """
 import os, sys, hashlib
@@ -222,7 +224,7 @@ def main():
             e = {"hash": h, "offset": off, "csize": len(data), "usize": 0, "scheme": 0}
             entries.append(e); by_hash[h] = e
 
-    write_fat(os.path.join(out, "patch3.fat"), header, entries)
+    write_fat(os.path.join(out, "patch3.fat" if full else "addon.fat"), header, entries)
     if full:
         with open(os.path.join(out, "patch3.dat"), "wb") as o:
             datf.seek(0)

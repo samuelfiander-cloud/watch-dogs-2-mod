@@ -1,6 +1,7 @@
 *.dat
 *.fat
-!build/patch3.fat
+!build/addon.fat
 *.zip
 *.rar
 __pycache__/
+!build/WD2E_Addons.zip

@@ -32,7 +32,7 @@ physics off, free 3D movement, a chase camera, a screen filter and a breath time
 | Up / down | Space / C or Left Ctrl | RB / LB |
 | Fast | hold Left Shift | hold L3 |
 
-Install: see `build/INSTALL.txt`.
+Install: download `build/WD2E_Addons.zip`, unzip into the folder with WD2E's `patch3.dat`, run `install.bat` (details in `build/INSTALL.txt`).
 
 ### Settings
 Add any of these lines to `WD2E_Config.txt` to change them (defaults shown):
