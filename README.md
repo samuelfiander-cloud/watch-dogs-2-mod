@@ -1,6 +1,6 @@
 # Watch Dogs 2 Mod
 
-Personal add-on built on top of **Watch Dogs 2 Extended** by HeySlickThatsMe
+Personal add-ons built on top of **Watch Dogs 2 Extended** by HeySlickThatsMe
 (https://www.nexusmods.com/watchdogs2/mods/82). For personal use only.
 
 Source mod files (`patch3.fat` / `patch3.dat`) are attached to the `v1` release.
@@ -18,57 +18,6 @@ Verified: unpack → pack reproduces the original WD2 Extended `patch3` byte-for
 `tools/known_names.txt` holds 538 recovered file paths; other files keep their hash names under `__unknown/`.
 
 Format reference: [Gibbed.Disrupt](https://github.com/gibbed/Gibbed.Disrupt) (zlib license).
-
-## Add-on: Underwater swimming (experimental)
-
-Press **B** (or hold **R3**) while swimming to dive. While diving the script takes over Marcus:
-physics off, free 3D movement, a chase camera, a screen filter and a breath timer.
-
-| | Keyboard | Gamepad |
-|---|---|---|
-| Dive / surface | B | hold R3 |
-| Swim | W A S D | left stick |
-| Steer | mouse | right stick |
-| Up / down | Space / C or Left Ctrl | RB / LB |
-| Fast | hold Left Shift | hold L3 |
-
-Install: download `build/WD2E_Addons.zip`, unzip into the folder with WD2E's `patch3.dat`, run `install.bat` (details in `build/INSTALL.txt`).
-
-### Settings
-Add any of these lines to `WD2E_Config.txt` to change them (defaults shown):
-
-```lua
-Globals.FREEROAM.Underwater_Enabled = 1
-Globals.FREEROAM.Underwater_Speed = 0.06          -- metres per frame
-Globals.FREEROAM.Underwater_FastMultiplier = 2.2
-Globals.FREEROAM.Underwater_VerticalSpeed = 0.05
-Globals.FREEROAM.Underwater_MaxDepth = 15         -- metres below where you dived (no seabed in places)
-Globals.FREEROAM.Underwater_Breath = 45           -- seconds, 0 = unlimited
-Globals.FREEROAM.Underwater_MouseSensitivity = 0.75
-Globals.FREEROAM.Underwater_PadSensitivity = 2.5
-Globals.FREEROAM.Underwater_InvertPadY = 0
-Globals.FREEROAM.Underwater_CameraDistance = 4.0
-Globals.FREEROAM.Underwater_CameraHeight = 0.8
-Globals.FREEROAM.Underwater_CameraFOV = 70
-Globals.FREEROAM.Underwater_BodyTilt = 0          -- try 60 or -60 to lean Marcus while swimming
-Globals.FREEROAM.Underwater_Filter = "underwater_murky" -- custom murky water effect, "" for none
-Globals.FREEROAM.Underwater_FilterRetrigger = 0     -- 1 = restart the effect every second (for short game effects)
-Globals.FREEROAM.Underwater_InvertPadMoveY = 0
-Globals.FREEROAM.Underwater_WaterLevel = -9999    -- set to the sea height to block diving on land
-Globals.FREEROAM.Underwater_ShowDebug = 1
-Globals.FREEROAM.Underwater_CameraSmoothing = 0.35  -- lower = smoother camera
-```
-
-**Insert + B** = emergency reset if a dive ever gets stuck.
-
-The murky water look is a new postfx sequence (`sequences\underwater_murky.cseq`) generated at build time from
-WD2E's flashback effect with a teal tint, lighter blur and stronger colour mask; tweak `LOOK` in
-`mod/underwater/murky.py` and rebuild. `tools/fcb.py` reads/writes the game's binary object format.
-
-### Limits
-WD2 has no underwater animations or underwater physics, so this is a scripted dive:
-Marcus keeps his surface-swim pose, there is no seabed collision (only the max depth),
-and there is no drowning damage (running out of air pushes you up).
 
 ## Add-on: Buyable houses
 
@@ -152,7 +101,6 @@ python mod/build.py patch3_original.fat patch3_original.dat build
 Checks (need Python + `pip install lupa`, or any LuaJIT):
 ```
 python mod/tests/verify_build.py patch3_original.fat patch3_original.dat build
-luajit mod/tests/test_underwater.lua mod/underwater/underwater_swim.lua
 luajit mod/tests/test_houses.lua mod/houses/houses.lua   # run from an empty folder
 luajit mod/tests/test_cctv.lua mod/cctv/cctv.lua
 luajit mod/tests/test_hud.lua mod/hud/hud.lua

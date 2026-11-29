@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the add-on into WD2 Extended's patch3 archive.
+"""Build the add-ons (houses, CCTV police, GTA HUD) into WD2 Extended's patch3 archive.
 
     python mod/build.py <original patch3.fat> <original patch3.dat> <output folder> [--full]
 
@@ -41,72 +41,18 @@ def replace_once(data: bytes, anchor: bytes, new: bytes, what: str) -> bytes:
     return data.replace(anchor, new)
 
 
-# ---------------------------------------------------------------- add-ons
-def addon_underwater(get, put):
-    d = os.path.join(HERE, "underwater")
-    # murky water screen effect, built from WD2E's flashback effect
-    sys.path.insert(0, d)
-    import murky
-    put(murky.EFFECT_PATH, murky.make_sequence(get(murky.SOURCE_PATH)))
-    put(murky.POSTFX_LIST_HASH, murky.register(get(murky.POSTFX_LIST_HASH)))
-    # 1) new script
-    put("domino\\freeroam\\underwater_swim.lua", crlf(open(os.path.join(d, "underwater_swim.lua")).read()))
-
-    # 2) start it from WD2E's bootstrap, right after the focus controller
-    boot = get(BOOTSTRAP)
-    anchor = b'  SCRIPT_FOCUSC = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/focus_controller.lua")\r\n'
-    boot = replace_once(boot, anchor, anchor + crlf(
-        "  \n"
-        "  --UNDERWATER SWIM ADD-ON\n"
-        "  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_UNDERWATER)\n"
-        '  SCRIPT_UNDERWATER = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/underwater_swim.lua")\n'
-    ), "bootstrap")
-    put(BOOTSTRAP, boot)
-
-    # 3) key bindings: dive key in the always-on "system" map + a layer used while diving
-    xml = get(INPUT_XML_HASH)
-    sys_anchor = (b'        <Binding signal="photo_mode_enable">\r\n'
+SYS_MAP_ANCHOR = (b'        <Binding signal="photo_mode_enable">\r\n'
                   b'            <!--<Input input="kb:lalt" action="hold"/>-->\r\n'
                   b'            <Input input="cs:map_open" action="hold"/>\r\n'
                   b'        </Binding>\r\n')
-    xml = replace_once(xml, sys_anchor, sys_anchor + crlf(
-        "\n"
-        "        <!--UNDERWATER SWIM ADD-ON: dive key-->\n"
-        '        <Binding input="kb:b" action="press" signal="uw_toggle" additive="1"/>\n'
-        '        <Binding input="pad:right_thumb_push" action="hold" signal="uw_toggle" additive="1"/>\n'
-        '        <Binding signal="uw_reset">\n'
-        '            <Input input="kb:insert" action="press"/>\n'
-        '            <Input input="kb:b" action="press"/>\n'
-        '        </Binding>\n'
-        "        <!--swim keys, also here in case the dive layer doesn't load (only used while diving)-->\n"
-        '        <Binding input="kb:w" action="update" signal="uw_forward" additive="1"/>\n'
-        '        <Binding input="kb:s" action="update" signal="uw_backward" additive="1"/>\n'
-        '        <Binding input="kb:a" action="update" signal="uw_left" additive="1"/>\n'
-        '        <Binding input="kb:d" action="update" signal="uw_right" additive="1"/>\n'
-        '        <Binding input="kb:space" action="update" signal="uw_up" additive="1"/>\n'
-        '        <Binding input="kb:c" action="update" signal="uw_down" additive="1"/>\n'
-        '        <Binding input="kb:lctrl" action="update" signal="uw_down" additive="1"/>\n'
-        '        <Binding input="kb:lshift" action="press" signal="uw_fast_on" additive="1"/>\n'
-        '        <Binding input="kb:lshift" action="release" signal="uw_fast_off" additive="1"/>\n'
-        '        <PadFilter name="uw_lstick" device="pad">\n'
-        '            <Binding input="left_thumb_leftright" axis="0" sensitivity="1" curve="Curves.MovementCurves.Joystick_LeftRight"/>\n'
-        '            <Binding input="left_thumb_updown" axis="1" sensitivity="1" curve="Curves.MovementCurves.Joystick_UpDown"/>\n'
-        '        </PadFilter>\n'
-        '        <PadFilter name="uw_rstick" device="pad">\n'
-        '            <Binding input="right_thumb_leftright" axis="0" sensitivity="1" curve="Curves.MovementCurves.Joystick_LeftRight"/>\n'
-        '            <Binding input="right_thumb_updown" axis="1" sensitivity="1" curve="Curves.MovementCurves.Joystick_UpDown"/>\n'
-        '        </PadFilter>\n'
-        '        <Binding input="pad:uw_lstick" action="update" signal="uw_pad_move" additive="1"/>\n'
-        '        <Binding input="pad:uw_rstick" action="update" signal="uw_pad_look" additive="1"/>\n'
-        '        <Binding input="mouse:move" action="update" signal="uw_mouse_move" additive="1"/>\n'
-        '        <Binding input="pad:right_shoulder" action="update" signal="uw_up" additive="1"/>\n'
-        '        <Binding input="pad:left_shoulder" action="update" signal="uw_down" additive="1"/>\n'
-    ), "input system map")
-    layer_anchor = b'  <ActionMap name="photomodecamera" isLayer="1">'
-    xml = replace_once(xml, layer_anchor, crlf(open(os.path.join(d, "keys.xml")).read()) + layer_anchor, "input layer")
-    put(INPUT_XML_HASH, xml)
 
 
+def add_system_keys(xml: bytes, block: str, what: str) -> bytes:
+    """Insert key bindings into WD2E's always-on "system" action map."""
+    return replace_once(xml, SYS_MAP_ANCHOR, SYS_MAP_ANCHOR + crlf("\n" + block), what)
+
+
+# ---------------------------------------------------------------- add-ons
 def addon_houses(get, put):
     d = os.path.join(HERE, "houses")
     put("domino\\freeroam\\houses.lua", crlf(open(os.path.join(d, "houses.lua")).read()))
@@ -135,8 +81,7 @@ def addon_houses(get, put):
     put(core_name, core)
 
     xml = get(INPUT_XML_HASH)
-    sys_anchor = b'        <!--UNDERWATER SWIM ADD-ON: dive key-->\r\n'
-    xml = replace_once(xml, sys_anchor, crlf(
+    xml = add_system_keys(xml, (
         "        <!--BUYABLE HOUSES ADD-ON-->\n"
         '        <Binding input="kb:h" action="click" signal="house_action" additive="1"/>\n'
         '        <Binding input="kb:h" action="hold" signal="house_gohome" additive="1"/>\n'
@@ -148,7 +93,7 @@ def addon_houses(get, put):
         '            <Input input="pad:left_shoulder" action="press"/>\n'
         '            <Input input="pad:right" action="press"/>\n'
         '        </Binding>\n'
-        "\n") + sys_anchor, "input system map (houses)")
+        "\n"), "input system map (houses)")
     put(INPUT_XML_HASH, xml)
 
 
@@ -167,14 +112,13 @@ def addon_cctv(get, put):
     put(BOOTSTRAP, boot)
 
     xml = get(INPUT_XML_HASH)
-    sys_anchor = b'        <!--UNDERWATER SWIM ADD-ON: dive key-->\r\n'
-    xml = replace_once(xml, sys_anchor, crlf(
+    xml = add_system_keys(xml, (
         "        <!--CCTV POLICE ADD-ON: debug scan-->\n"
         '        <Binding signal="cctv_debug">\n'
         '            <Input input="kb:insert" action="press"/>\n'
         '            <Input input="kb:c" action="press"/>\n'
         '        </Binding>\n'
-        "\n") + sys_anchor, "input system map (cctv)")
+        "\n"), "input system map (cctv)")
     put(INPUT_XML_HASH, xml)
 
 
@@ -193,8 +137,7 @@ def addon_hud(get, put):
     put(BOOTSTRAP, boot)
 
     xml = get(INPUT_XML_HASH)
-    sys_anchor = b'        <!--UNDERWATER SWIM ADD-ON: dive key-->\r\n'
-    xml = replace_once(xml, sys_anchor, crlf(
+    xml = add_system_keys(xml, (
         "        <!--GTA STYLE HUD ADD-ON-->\n"
         '        <Binding input="kb:z" action="click" signal="hud_peek" additive="1"/>\n'
         '        <Binding input="kb:z" action="hold" signal="hud_toggle" additive="1"/>\n'
@@ -202,7 +145,7 @@ def addon_hud(get, put):
         '            <Input input="pad:left_shoulder" action="press"/>\n'
         '            <Input input="pad:down" action="press"/>\n'
         '        </Binding>\n'
-        "\n") + sys_anchor, "input system map (hud)")
+        "\n"), "input system map (hud)")
     put(INPUT_XML_HASH, xml)
 
 
@@ -217,7 +160,7 @@ def addon_common(get, put):
 
 # addon_common must stay LAST: each add-on inserts right after the same anchor, so the
 # last one inserted ends up first in the startup script.
-ADDONS = [addon_underwater, addon_houses, addon_cctv, addon_hud, addon_common]
+ADDONS = [addon_houses, addon_cctv, addon_hud, addon_common]
 
 
 # ---------------------------------------------------------------- build
