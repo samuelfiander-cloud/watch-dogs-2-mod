@@ -40,6 +40,20 @@ Globals.FREEROAM.Houses_Price_ThrussPenthouse = 240000
 Globals.FREEROAM.Houses_Price_CEOHouse = 300000
 ```
 
+### Police raids
+If CCTV has identified you and you own a house, police watch your home: travel home is blocked (also
+during any police chase), and arriving at an owned house starts a `Raid_Delay` second stakeout
+warning before a chase at `Raid_HeatLevel`. They keep watching `Raid_StakeoutLinger` seconds after
+identification ends.
+
+```lua
+Globals.FREEROAM.Raid_Enabled = 1
+Globals.FREEROAM.Raid_Delay = 12
+Globals.FREEROAM.Raid_StakeoutLinger = 120
+Globals.FREEROAM.Raid_HeatLevel = 3
+Globals.FREEROAM.Raid_Cooldown = 120
+```
+
 ## Add-on: CCTV police (needs Nomad Scripthook)
 
 Security cameras that see you kill a civilian, down/kill a cop or assault someone send the

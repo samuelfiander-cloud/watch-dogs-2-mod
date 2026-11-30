@@ -12,6 +12,10 @@
 --
 --		Ownership is saved to WD2_Houses.txt next to WD2E_Config.txt.
 --
+--		POLICE RAIDS	:	Identified by CCTV (cctv.lua) and you own a house? The police
+--							know where you live: no travelling home, and if you go home
+--							while they're watching, they move in after a short warning.
+--
 -- *****************************************************************************************
 
 export = {}
@@ -96,6 +100,18 @@ local function H_SaveFilePath()
   return "WD2_Houses.txt"
 end
 
+local function H_PoliceOnYou()
+  local F = Globals.FREEROAM
+  return F.Felony_Combat == 1 or F.Felony_Search == 1 or F.Felony_Arrest == 1 or F.Felony_SFPD_State == 3
+end
+
+local function H_OwnsAny()
+  for _, h in ipairs(HOUSES) do
+    if Globals.FREEROAM.House_Owned[h.id] == 1 then return true end
+  end
+  return false
+end
+
 --Used by the patched interiors_core.lua: 1 = interior may load
 HouseAccess = function(interiorName)
   if Globals.FREEROAM.Houses_Enabled ~= 1 then return 1 end
@@ -125,6 +141,11 @@ function export:Init(cbox)
   H_Default("Houses_Price_SmartHouse", 150000)
   H_Default("Houses_Price_ThrussPenthouse", 240000)
   H_Default("Houses_Price_CEOHouse", 300000)
+  H_Default("Raid_Enabled", 1)
+  H_Default("Raid_Delay", 12)            --seconds of warning at home before police move in
+  H_Default("Raid_StakeoutLinger", 120)  --seconds police keep watching after you stop being identified
+  H_Default("Raid_HeatLevel", 3)
+  H_Default("Raid_Cooldown", 120)        --seconds between raids
   if type(Globals.FREEROAM.House_Owned) ~= "table" then Globals.FREEROAM.House_Owned = {} end
   if type(Globals.FREEROAM.House_Spawn) ~= "table" then Globals.FREEROAM.House_Spawn = {} end
 
@@ -133,6 +154,11 @@ function export:Init(cbox)
   self.Near = {}
   self.PendingCheck = nil
   self.Teleporting = 0
+  self.Stakeout = 0
+  self.RaidTimer = nil
+  self.RaidHouse = nil
+  self.RaidCooldown = 0
+  self.WatchNotified = false
 
   --[0] 1 second proximity loop
   self[0] = cbox:CreateBox("Domino/System/Timer_v2.lua")
@@ -262,12 +288,16 @@ function export:Loop_Body()
     self.PendingCheck = nil
   end
 
+  self:RaidTick()
+
   for _, h in ipairs(HOUSES) do
     local inside = H_Distance(h) < h.radius
     if inside and not self.Near[h.id] then
       self.Near[h.id] = true
       if Globals.FREEROAM.House_Owned[h.id] == 1 then
-        H_Notify("Welcome home: " .. h.name .. "\nTap H to set your spawn point here.", 4)
+        if self.RaidTimer == nil then --a stakeout warning matters more
+          H_Notify("Welcome home: " .. h.name .. "\nTap H to set your spawn point here.", 4)
+        end
       elseif H_StoryUnlocked(h) then
         H_Notify("[CSS_RED]FOR SALE[CSS_END]: " .. h.name .. "\n" .. H_Money(H_Price(h)) .. "  -  tap H to buy", 6)
       end
@@ -333,6 +363,65 @@ function export:Buy(h)
   H_Notify("You bought the " .. h.name .. " for " .. H_Money(price) .. "!\nHold H anywhere to travel home.", 6)
 end
 
+-- *****************************************************************************************
+-- Police raids (needs the CCTV add-on to identify you)
+-- *****************************************************************************************
+
+function export:PoliceWatching()
+  if Globals.FREEROAM.Raid_Enabled ~= 1 then return false end
+  local id = Globals.FREEROAM.CCTV_Identified
+  return (id ~= nil and id > 0) or self.Stakeout > 0
+end
+
+function export:RaidTick()
+  local F = Globals.FREEROAM
+  if F.Raid_Enabled ~= 1 then return end
+  if self.RaidCooldown > 0 then self.RaidCooldown = self.RaidCooldown - 1 end
+
+  local identified = F.CCTV_Identified ~= nil and F.CCTV_Identified > 0
+  local owns = H_OwnsAny()
+  if identified and owns then
+    self.Stakeout = F.Raid_StakeoutLinger
+    if not self.WatchNotified then
+      self.WatchNotified = true
+      H_Notify("[CSS_RED]Police know where you live.[CSS_END]\nThey're watching your home - stay away for a while.", 5)
+    end
+  elseif self.Stakeout > 0 then
+    self.Stakeout = self.Stakeout - 1
+    if self.Stakeout == 0 and self.RaidTimer == nil then
+      self.WatchNotified = false
+      H_Notify("Police stopped watching your home.", 3)
+    end
+  end
+
+  --at one of your houses while they're watching?
+  local here = nil
+  for _, h in ipairs(HOUSES) do
+    if F.House_Owned[h.id] == 1 and H_Distance(h) < h.radius then here = h; break end
+  end
+
+  if self.RaidTimer ~= nil then
+    if here == nil then
+      self.RaidTimer = nil
+      H_Notify("You slipped away before they moved in.", 3)
+    elseif H_PoliceOnYou() then
+      self.RaidTimer = nil --already a chase going on
+    else
+      self.RaidTimer = self.RaidTimer - 1
+      if self.RaidTimer <= 0 then
+        self.RaidTimer = nil
+        self.RaidCooldown = F.Raid_Cooldown
+        H_Notify("[CSS_RED]POLICE RAID![CSS_END] They're moving in on the " .. here.name .. "!", 4)
+        FelonyStartChase(GetLocalPlayerEntityId(), F.CCTV_PoliceFaction or 1, F.Raid_HeatLevel, F.CCTV_ChaseStart or 2)
+      end
+    end
+  elseif here ~= nil and self:PoliceWatching() and self.RaidCooldown <= 0 and not H_PoliceOnYou() then
+    self.RaidTimer = F.Raid_Delay
+    self.RaidHouse = here.id
+    H_Notify("[CSS_RED]Cops are staking out the " .. here.name .. "![CSS_END]\nGet out within " .. F.Raid_Delay .. "s or they move in.", 5)
+  end
+end
+
 function export:SetSpawn(h, silent)
   local e = GetLocalPlayerEntityId()
   Globals.FREEROAM.House_Spawn[h.id] = { GetEntityPosition(e, 0), GetEntityPosition(e, 1), GetEntityPosition(e, 2), GetEntityAngle(e, 2) }
@@ -353,6 +442,14 @@ function export:GoHome()
   end
   if self.Teleporting == 1 then return end
   if Globals.FREEROAM.Wasted == 1 then return end
+  if H_PoliceOnYou() then
+    H_Notify("You can't go home with the police on your tail.", 3)
+    return
+  end
+  if self:PoliceWatching() then
+    H_Notify("[CSS_RED]Police are watching your home.[CSS_END]\nGoing there now would walk you straight into them.", 4)
+    return
+  end
   self.Teleporting = 1
   local e = GetLocalPlayerEntityId()
   SetPhysicsEnabled(e, 0)

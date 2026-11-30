@@ -20,6 +20,8 @@ function checkInteriorDLC2(m) return 0 end
 function GetCash() return cash end
 function ExecuteReward_V2(e, item) assert(item == "Items.12645602516295515460"); rewards = rewards + 1; cash = cash - 30000 end
 function SaveTheGame() saves = saves + 1 end
+local chases = {}
+function FelonyStartChase(t, f, lvl, mode) chases[#chases + 1] = { f = f, lvl = lvl } end
 function isScripthookInstalled() return 1 end
 ScriptHook = { ShowNotification = function(m) notes[#notes + 1] = (m:gsub("<.->", ""):gsub("%[.-%]", ""):gsub("\n", " ")) end }
 print = function() end
@@ -81,6 +83,39 @@ played["MissionList.-9223372026898251315"] = true
 cash = 1000000; rewards = 0
 P[1], P[2], P[3] = 5, 263, 300
 key(G2, "house_action"); assert(rewards == 4 and last():find("%$120,000"), last())
+
+-- ===== police raids =====
+local F = Globals.FREEROAM
+local function tick2(n) for i = 1, n do G2[0].TimeElapsed(G2[0]) end end
+Globals.FREEROAM.Houses_Price_ThrussPenthouse = nil
+Globals.FREEROAM.House_HomeId = "SmartHouse"
+-- not identified: travel home works
+P[1], P[2], P[3] = -500, 900, 10; key(G2, "house_gohome"); assert(P[1] == 1560); G2[1].TimeElapsed(G2[1])
+-- identified by CCTV -> "they know where you live", travel home blocked
+P[1], P[2], P[3] = -500, 900, 10
+F.CCTV_Identified = 100; tick2(1)
+assert(last():find("know where you live"), last())
+key(G2, "house_gohome"); assert(P[1] == -500 and last():find("watching your home"), "travel home should be blocked")
+-- walk up to the Smart House: stakeout warning, then raid after 12 s
+P[1], P[2], P[3] = 1552, 1294, 156; tick2(1)
+assert(last():find("staking out the Smart House"), last())
+tick2(11); assert(#chases == 0, "not yet")
+tick2(1); assert(#chases == 1 and chases[1].lvl == 3 and chases[1].f == 1 and last():find("POLICE RAID"), last())
+-- cooldown: no second raid straight away
+tick2(5); assert(#chases == 1)
+-- leaving during the warning = slipped away
+chases = {}; G2.RaidCooldown = 0; P[1] = -500; tick2(1); P[1] = 1552; tick2(1)
+assert(last():find("staking out"), last()); tick2(3); P[1] = -500; tick2(1)
+assert(last():find("slipped away") and #chases == 0, last())
+-- police already chasing: can't travel home, no extra raid
+F.Felony_Combat = 1; key(G2, "house_gohome"); assert(last():find("on your tail"), last()); F.Felony_Combat = 0
+-- identification wears off -> stakeout lingers 120 s -> then over
+F.CCTV_Identified = 0; tick2(119); key(G2, "house_gohome"); assert(P[1] == -500, "still watching during linger")
+tick2(1); assert(last():find("stopped watching"), last())
+key(G2, "house_gohome"); assert(P[1] == 1560, "travel home works again"); G2[1].TimeElapsed(G2[1])
+-- raids switched off
+F.Raid_Enabled = 0; F.CCTV_Identified = 100; P[1] = -500; key(G2, "house_gohome"); assert(P[1] == 1560)
+F.Raid_Enabled = 1; F.CCTV_Identified = 0
 
 -- feature switch off unlocks everything
 Globals.FREEROAM.Houses_Enabled = 0

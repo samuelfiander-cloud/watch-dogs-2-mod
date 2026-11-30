@@ -30,6 +30,12 @@ BUYABLE HOUSES
   Ownership is saved in WD2_Houses.txt next to WD2E_Config.txt. Delete it to reset.
   Get out of any vehicle before travelling home.
 
+POLICE RAIDS (houses + CCTV together)
+  If CCTV has identified you and you own a house, the police know where you live:
+  - You can't travel home (hold H) while they're watching, or while police chase you.
+  - Go home anyway and you get 12 seconds to leave before they move in.
+  - They keep watching for 2 minutes after your identification wears off.
+
 CCTV POLICE  (needs Nomad Scripthook R185, same as WD2E's own scripthook features)
   Security cameras report crimes they SEE you commit: killing civilians,
   downing/killing cops, and assault/takedowns.
@@ -75,6 +81,7 @@ TEST CHECKLIST - tell me what happens for each
   [ ] Houses: buy it - money taken? interior loads? hold H elsewhere - travel home works?
   [ ] CCTV: stand by a street camera, Insert + C - what does it say?
   [ ] CCTV: knock someone out in front of a camera - warning? police after the timer?
+  [ ] Raids: get identified, then go to your house - stakeout warning? raid after 12 s?
 
 TURNING THINGS OFF
   Add to WD2E_Config.txt:
