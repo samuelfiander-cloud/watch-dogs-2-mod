@@ -151,6 +151,11 @@ function export:Init(cbox)
 
   self.SavePath = H_SaveFilePath()
   self:LoadOwnership()
+  local houses = self
+  HousesGiveAll = function() --used by the mod menu
+    for _, h in ipairs(HOUSES) do Globals.FREEROAM.House_Owned[h.id] = 1 end
+    houses:SaveOwnership()
+  end
   self.Near = {}
   self.PendingCheck = nil
   self.Teleporting = 0
@@ -375,6 +380,12 @@ end
 
 function export:RaidTick()
   local F = Globals.FREEROAM
+  if F.Raid_ClearNow == 1 then --mod menu: clear heat
+    F.Raid_ClearNow = 0
+    self.Stakeout = 0
+    self.RaidTimer = nil
+    self.WatchNotified = false
+  end
   if F.Raid_Enabled ~= 1 then return end
   if self.RaidCooldown > 0 then self.RaidCooldown = self.RaidCooldown - 1 end
 

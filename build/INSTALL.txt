@@ -1,4 +1,4 @@
-WD2 EXTENDED ADD-ONS (houses, CCTV police, GTA HUD) - install
+WD2 EXTENDED ADD-ONS (houses, CCTV police, GTA HUD, mod menu) - install
 ==========================================================
 
 You need: your ORIGINAL WD2 Extended patch3.dat + patch3.fat (already in your game).
@@ -59,6 +59,19 @@ GTA STYLE HUD
   Gamepad:   LB + D-pad Down = quick look
   (WD2's HUD graphics can't be redrawn by a script - this controls WHEN things show.)
 
+MOD MENU  (needs Nomad Scripthook - it's drawn with Scripthook notifications)
+  Open / close:  F7          gamepad: LB + D-pad Up
+  Move:          Up / Down   gamepad: D-pad Up / Down
+  Select:        Enter       gamepad: A
+  Close:         Backspace   gamepad: B
+  - God mode, infinite ammo, no recoil, infinite drone/jumper battery,
+    no drone cooldown, never wanted
+  - Clear police heat + CCTV + house stakeout
+  - +$100,000, +100,000 followers
+  - Max level: pumps followers to max level so you get research points for EVERY skill,
+    then unlock them in the skill menu (takes ~2 minutes, select again to stop)
+  - Own every house
+
 LOG FILE (please send me this after testing!)
   The add-ons now write WD2_Addons_log.txt next to WD2E_Config.txt (or in the
   game folder). It lists what each add-on did and any error with the reason.
@@ -81,6 +94,7 @@ TEST CHECKLIST - tell me what happens for each
   [ ] Houses: buy it - money taken? interior loads? hold H elsewhere - travel home works?
   [ ] CCTV: stand by a street camera, Insert + C - what does it say?
   [ ] CCTV: knock someone out in front of a camera - warning? police after the timer?
+  [ ] Mod menu: F7 opens it? god mode works? max level gives research points?
   [ ] Raids: get identified, then go to your house - stakeout warning? raid after 12 s?
 
 TURNING THINGS OFF

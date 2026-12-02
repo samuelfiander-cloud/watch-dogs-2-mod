@@ -317,6 +317,12 @@ function export:Loop_Body()
   l0:Start()
   if not self:Active() then return end
 
+  if Globals.FREEROAM.CCTV_ClearNow == 1 then --mod menu: clear heat
+    Globals.FREEROAM.CCTV_ClearNow = 0
+    self.Reports = {}
+    Globals.FREEROAM.CCTV_Identified = 0
+  end
+
   local _, px, py, pz = C_Player()
   local mult = Globals.FREEROAM.CCTV_ResponseMultiplier
   local needScan = Globals.FREEROAM.CCTV_Identified > 0

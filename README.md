@@ -103,6 +103,15 @@ Globals.FREEROAM.HUD_PeekTime = 8
 Globals.FREEROAM.HUD_CombatLinger = 6
 ```
 
+## Add-on: Mod menu
+
+**F7** (LB + D-pad Up) opens a Scripthook-notification menu; arrows / D-pad to move, Enter / A to select,
+Backspace / B to close. Items: god mode (`PawnHealthController` SetInvincible, re-applied every 3 s),
+WD2E's trainer flags (infinite ammo, no recoil, infinite battery, no drone cooldown), never wanted,
+clear heat (felony + CCTV + stakeout), +$100k, +100k followers, max level (10k-follower rewards until
+WD2E's max of 37,682,800, which gives research points for every skill; stops itself if followers stop
+rising), and own every house.
+
 ## Log file
 
 All add-ons write `WD2_Addons_log.txt` next to `WD2E_Config.txt`: start-up info (Scripthook detected or not),
