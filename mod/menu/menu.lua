@@ -22,6 +22,20 @@ local function ADDON_SAFE(name, fn, ...)
   return ok, err
 end
 
+--Show text on screen. Uses Nomad Scripthook directly whenever it is loaded (WD2E's own
+--detection is strict about file sizes and folders and can say "no" when it is installed),
+--otherwise falls back to the game's own text drawing.
+local function ADDON_SHOW(msg, seconds)
+  if type(ScriptHook) == "table" and ScriptHook.ShowNotification ~= nil then
+    if pcall(ScriptHook.ShowNotification, msg, seconds) then return true end
+  end
+  if DrawTextToScreen ~= nil then
+    local plain = msg:gsub("<.->", ""):gsub("%[.-%]", "")
+    pcall(DrawTextToScreen, plain, seconds, "white")
+  end
+  return false
+end
+
 local MAX_FOLLOWERS = 37682800                     --WD2E's own "max level" value
 local FOLLOWERS_10K = "Items.9223372077818398534"  --10,000 followers reward
 local CASH_10K = "Items.9223372048779332320"       --$10,000 reward
@@ -29,9 +43,7 @@ local TICK = 0.25
 
 local function M_Notify(msg, seconds)
   ADDON_LOG("notify: " .. tostring(msg))
-  if isScripthookInstalled ~= nil and isScripthookInstalled() == 1 then
-    ScriptHook.ShowNotification(msg, seconds or 2)
-  end
+  ADDON_SHOW(msg, seconds or 2)
 end
 
 local function M_Followers()
@@ -118,6 +130,9 @@ end
 function export:In()
   local l0
   ADDON_LOG("ready")
+  ADDON_LOG("Scripthook API loaded: " .. tostring(type(ScriptHook) == "table") ..
+            ", WD2E thinks Scripthook is installed: " .. tostring(isScripthookInstalled ~= nil and isScripthookInstalled() == 1))
+  self.Welcome = 8 --show the 'loaded' message a couple of seconds after start
   l0 = self[1]
   l0.Player = GetLocalPlayerEntityId()
   l0.Input = { "menu_toggle", "menu_up", "menu_down", "menu_select", "menu_back" }
@@ -306,6 +321,14 @@ function export:Step()
           M_Notify(string.format("Levelling up... %d%%", math.floor(f * 100 / MAX_FOLLOWERS)), 2)
         end
       end
+    end
+  end
+
+  if self.Welcome ~= nil then
+    self.Welcome = self.Welcome - 1
+    if self.Welcome <= 0 then
+      self.Welcome = nil
+      M_Notify("<font size='24'>[BULLETICON] WD2E add-ons loaded [BULLETICON]</font>\nF7 = mod menu", 6)
     end
   end
 

@@ -28,6 +28,20 @@ local function ADDON_SAFE(name, fn, ...)
   return ok, err
 end
 
+--Show text on screen. Uses Nomad Scripthook directly whenever it is loaded (WD2E's own
+--detection is strict about file sizes and folders and can say "no" when it is installed),
+--otherwise falls back to the game's own text drawing.
+local function ADDON_SHOW(msg, seconds)
+  if type(ScriptHook) == "table" and ScriptHook.ShowNotification ~= nil then
+    if pcall(ScriptHook.ShowNotification, msg, seconds) then return true end
+  end
+  if DrawTextToScreen ~= nil then
+    local plain = msg:gsub("<.->", ""):gsub("%[.-%]", "")
+    pcall(DrawTextToScreen, plain, seconds, "white")
+  end
+  return false
+end
+
 local TICK = 0.1
 local ELEMENTS = { "Minimap", "Marker", "Reticle", "Consommable", "DistrictMonitoring" }
 
@@ -37,9 +51,7 @@ end
 
 local function U_Notify(msg, seconds)
   ADDON_LOG("notify: " .. tostring(msg))
-  if isScripthookInstalled ~= nil and isScripthookInstalled() == 1 then
-    ScriptHook.ShowNotification(msg, seconds or 2)
-  end
+  ADDON_SHOW(msg, seconds or 2)
 end
 
 local function U_Money(n)

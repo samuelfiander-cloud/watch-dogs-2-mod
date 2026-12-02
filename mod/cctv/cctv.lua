@@ -28,6 +28,20 @@ local function ADDON_SAFE(name, fn, ...)
   return ok, err
 end
 
+--Show text on screen. Uses Nomad Scripthook directly whenever it is loaded (WD2E's own
+--detection is strict about file sizes and folders and can say "no" when it is installed),
+--otherwise falls back to the game's own text drawing.
+local function ADDON_SHOW(msg, seconds)
+  if type(ScriptHook) == "table" and ScriptHook.ShowNotification ~= nil then
+    if pcall(ScriptHook.ShowNotification, msg, seconds) then return true end
+  end
+  if DrawTextToScreen ~= nil then
+    local plain = msg:gsub("<.->", ""):gsub("%[.-%]", "")
+    pcall(DrawTextToScreen, plain, seconds, "white")
+  end
+  return false
+end
+
 local CRIMES = {
   assault = { label = "Assault",        level = 1, delay = 45, patrol = 60 },
   murder  = { label = "Murder",         level = 3, delay = 25, patrol = 120 },
@@ -43,9 +57,7 @@ end
 
 local function C_Notify(msg, seconds)
   ADDON_LOG("notify: " .. tostring(msg))
-  if isScripthookInstalled ~= nil and isScripthookInstalled() == 1 then
-    ScriptHook.ShowNotification("<font size='25'>[CSS_RED][BULLETICON] CCTV [BULLETICON][CSS_END]\n" .. msg .. "</font>", seconds or 4)
-  end
+  ADDON_SHOW("<font size='25'>[CSS_RED][BULLETICON] CCTV [BULLETICON][CSS_END]\n" .. msg .. "</font>", seconds or 4)
   print("CCTV: " .. msg)
 end
 
@@ -192,7 +204,7 @@ end
 
 function export:Active()
   if Globals.FREEROAM.CCTV_Enabled ~= 1 then return false end
-  if isScripthookInstalled == nil or isScripthookInstalled() ~= 1 then
+  if type(ScriptHook) ~= "table" or ScriptHook.GetEntitiesInRange == nil then
     if not self.WarnedNoScripthook then
       self.WarnedNoScripthook = true
       print("CCTV: Nomad Scripthook not found, CCTV police add-on disabled")
@@ -467,8 +479,8 @@ end
 
 function export:DebugScan_Body()
   self = self._graph
-  if isScripthookInstalled == nil or isScripthookInstalled() ~= 1 then
-    print("CCTV debug needs Nomad Scripthook")
+  if type(ScriptHook) ~= "table" or ScriptHook.GetEntitiesInRange == nil then
+    C_Notify("CCTV needs Nomad Scripthook, and it isn't loaded.", 4)
     return
   end
   local _, px, py, pz = C_Player()

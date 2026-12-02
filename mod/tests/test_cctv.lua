@@ -98,7 +98,12 @@ assert(G.Reports[1].level == 5)
 -- 12. police already chasing -> no duplicate chase
 sec(6); Globals.FREEROAM.Felony_Combat = 1; sec(15); assert(#chases == 0); Globals.FREEROAM.Felony_Combat = 0
 -- 13. no scripthook -> off
-reset(); isScripthookInstalled = function() return 0 end
+reset(); local savedSH = ScriptHook; ScriptHook = nil
 spawn("civ9", { x = 1, y = 3, z = 0, yaw = 0, name = "civ" }); groups[0] = { "civ9" }
 hit("civ8", "Killed"); assert(#G.Reports == 0)
+ScriptHook = savedSH
+-- 14. WD2E's strict Scripthook check says "no" but Scripthook is loaded -> CCTV still works
+isScripthookInstalled = function() return 0 end
+spawn("civ10", { x = 1, y = 4, z = 0, yaw = 0, name = "civ" }); groups[0] = { "civ10" }; refresh()
+hit("civ10", "Killed"); assert(#G.Reports == 1, "CCTV must not depend on WD2E's detection")
 io.write("ALL CCTV TESTS PASSED\n")

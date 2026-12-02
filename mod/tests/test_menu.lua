@@ -83,4 +83,17 @@ go("Own every house"); assert(housesAll == 1)
 -- close
 go("Close menu"); assert(not G.Open and not maps.addon_menu)
 key("menu_toggle"); key("menu_back"); assert(not G.Open)
+-- startup 'loaded' message appears after a couple of seconds
+local G2 = setmetatable({}, { __index = export }); G2:Create(cbox); G2:Init(cbox); G2:In()
+G2[0].TimeElapsed(G2[0]); for i = 1, 10 do G2[0].TimeElapsed(G2[0]) end
+assert(table.concat(notes, "|"):find("add%-ons loaded"), "welcome message")
+-- WD2E's strict check says Scripthook is missing, but it IS loaded: menu still shows
+isScripthookInstalled = function() return 0 end
+local before = #notes; key("menu_toggle"); assert(#notes > before and last():find("MOD MENU"), "menu must show without WD2E detection")
+key("menu_toggle")
+-- Scripthook really missing: falls back to the game's own text drawing
+local drawn = nil; DrawTextToScreen = function(t) drawn = t end
+local sh = ScriptHook; ScriptHook = nil
+key("menu_toggle"); assert(drawn and drawn:find("MOD MENU") and not drawn:find("<font"), "fallback text: " .. tostring(drawn))
+ScriptHook = sh; key("menu_toggle")
 io.write("ALL MENU TESTS PASSED\n")
