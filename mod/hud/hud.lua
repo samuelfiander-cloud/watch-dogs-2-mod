@@ -131,6 +131,9 @@ end
 function export:In()
   local l0
   ADDON_LOG("ready")
+  ADDON_LOG("Scripthook API loaded: " .. tostring(type(ScriptHook) == "table") ..
+            ", WD2E thinks Scripthook is installed: " .. tostring(isScripthookInstalled ~= nil and isScripthookInstalled() == 1))
+  self.Welcome = 30 --ticks (3 s) until the 'loaded' message
   l0 = self[1]
   l0.Player = GetLocalPlayerEntityId()
   l0.Input = { "hud_peek", "hud_toggle" }
@@ -183,6 +186,14 @@ function export:Loop_Body()
   l0:Start()
   local F = Globals.FREEROAM
   self.Ticks = self.Ticks + 1
+
+  if self.Welcome ~= nil then
+    self.Welcome = self.Welcome - 1
+    if self.Welcome <= 0 then
+      self.Welcome = nil
+      U_Notify("<font size='24'>[BULLETICON] WD2E add-ons loaded [BULLETICON]</font>\nHouses, CCTV police, GTA HUD", 6)
+    end
+  end
 
   if F.HUD_Enabled ~= 1 then
     if next(self.Applied) ~= nil then self:RestoreAll() end

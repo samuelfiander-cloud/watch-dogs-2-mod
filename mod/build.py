@@ -158,64 +158,9 @@ def addon_common(get, put):
     put(BOOTSTRAP, boot)
 
 
-def addon_menu(get, put):
-    d = os.path.join(HERE, "menu")
-    put("domino\\freeroam\\menu.lua", crlf(open(os.path.join(d, "menu.lua")).read()))
-
-    boot = get(BOOTSTRAP)
-    anchor = b'  SCRIPT_FOCUSC = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/focus_controller.lua")\r\n'
-    boot = replace_once(boot, anchor, anchor + crlf(
-        "  \n"
-        "  --MOD MENU ADD-ON\n"
-        "  CDominoManager_GetInstance():RemoveDominoEntity(SCRIPT_MODMENU)\n"
-        '  SCRIPT_MODMENU = CDominoManager_GetInstance():SpawnDominoEntity("Domino/Freeroam/menu.lua")\n'
-    ), "bootstrap (menu)")
-    put(BOOTSTRAP, boot)
-
-    xml = get(INPUT_XML_HASH)
-    keys = (
-        "        <!--MOD MENU ADD-ON: open with F7 / LB + D-pad Up (navigation keys only act while it's open)-->\n"
-        '        <Binding input="kb:f7" action="press" signal="menu_toggle" additive="1"/>\n'
-        '        <Binding signal="menu_toggle">\n'
-        '            <Input input="pad:left_shoulder" action="press"/>\n'
-        '            <Input input="pad:up" action="press"/>\n'
-        '        </Binding>\n'
-        '        <Binding input="kb:up" action="press" signal="menu_up" additive="1"/>\n'
-        '        <Binding input="kb:down" action="press" signal="menu_down" additive="1"/>\n'
-        '        <Binding input="kb:return" action="press" signal="menu_select" additive="1"/>\n'
-        '        <Binding input="kb:backspace" action="press" signal="menu_back" additive="1"/>\n'
-        '        <Binding input="pad:up" action="press" signal="menu_up" additive="1"/>\n'
-        '        <Binding input="pad:down" action="press" signal="menu_down" additive="1"/>\n'
-        '        <Binding input="pad:a" action="press" signal="menu_select" additive="1"/>\n'
-        '        <Binding input="pad:b" action="press" signal="menu_back" additive="1"/>\n'
-        "\n")
-    xml = add_system_keys(xml, keys, "input system map (menu)")
-    # layer pushed while the menu is open: takes the D-pad / A / B so the game doesn't also act on them
-    layer = (
-        "  <!-- MOD MENU ADD-ON: key layer while the menu is open -->\n"
-        '  <ActionMap name="addon_menu" isLayer="1">\n'
-        '    <Binding input="kb:up" action="press" signal="menu_up" consume="1"/>\n'
-        '    <Binding input="kb:down" action="press" signal="menu_down" consume="1"/>\n'
-        '    <Binding input="kb:return" action="press" signal="menu_select" consume="1"/>\n'
-        '    <Binding input="kb:backspace" action="press" signal="menu_back" consume="1"/>\n'
-        '    <Binding input="kb:f7" action="press" signal="menu_toggle" consume="1"/>\n'
-        '    <Binding input="pad:up" action="press" signal="menu_up" consume="1"/>\n'
-        '    <Binding input="pad:down" action="press" signal="menu_down" consume="1"/>\n'
-        '    <Binding input="pad:a" action="press" signal="menu_select" consume="1"/>\n'
-        '    <Binding input="pad:b" action="press" signal="menu_back" consume="1"/>\n'
-        '    <Binding input="pad:a" action="click" signal="" consume="1"/>\n'
-        '    <Binding input="pad:b" action="click" signal="" consume="1"/>\n'
-        '    <Binding input="pad:up" action="click" signal="" consume="1"/>\n'
-        '    <Binding input="pad:down" action="click" signal="" consume="1"/>\n'
-        "  </ActionMap>\n\n")
-    layer_anchor = b'  <ActionMap name="photomodecamera" isLayer="1">'
-    xml = replace_once(xml, layer_anchor, crlf(layer) + layer_anchor, "input layer (menu)")
-    put(INPUT_XML_HASH, xml)
-
-
 # addon_common must stay LAST: each add-on inserts right after the same anchor, so the
 # last one inserted ends up first in the startup script.
-ADDONS = [addon_houses, addon_cctv, addon_hud, addon_menu, addon_common]
+ADDONS = [addon_houses, addon_cctv, addon_hud, addon_common]
 
 
 # ---------------------------------------------------------------- build

@@ -103,14 +103,12 @@ Globals.FREEROAM.HUD_PeekTime = 8
 Globals.FREEROAM.HUD_CombatLinger = 6
 ```
 
-## Add-on: Mod menu
+## Messages and Scripthook
 
-**F7** (LB + D-pad Up) opens a Scripthook-notification menu; arrows / D-pad to move, Enter / A to select,
-Backspace / B to close. Items: god mode (`PawnHealthController` SetInvincible, re-applied every 3 s),
-WD2E's trainer flags (infinite ammo, no recoil, infinite battery, no drone cooldown), never wanted,
-clear heat (felony + CCTV + stakeout), +$100k, +100k followers, max level (10k-follower rewards until
-WD2E's max of 37,682,800, which gives research points for every skill; stops itself if followers stop
-rising), and own every house.
+Add-on messages use Nomad Scripthook's notifications whenever the `ScriptHook` API is loaded, even if
+WD2E's own (file-size based) detection says it isn't installed; without Scripthook they fall back to
+`DrawTextToScreen`. A "WD2E add-ons loaded" message appears a few seconds after loading in.
+Use a separate trainer (e.g. ScriptHook Trainer Extended) for cheats.
 
 ## Log file
 

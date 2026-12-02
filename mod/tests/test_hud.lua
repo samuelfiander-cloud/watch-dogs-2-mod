@@ -54,4 +54,8 @@ for _, e in ipairs({ "Minimap", "Marker", "Reticle", "Consommable", "DistrictMon
 key("hud_toggle"); run(0.2); assert(disp.Minimap == 0)
 -- settings: always-on minimap
 F.HUD_MinimapOnFoot = 1; run(0.2); assert(disp.Minimap == 1 and disp.Marker == 1)
+assert(table.concat(notes, "|"):find("add%-ons loaded"), "welcome message")
+-- WD2E's strict Scripthook check says no, but Scripthook is loaded: popups still show
+isScripthookInstalled = function() return 0 end
+local n = #notes; cash = cash + 500; run(0.6); assert(#notes > n and notes[#notes]:find("%+%$500"), notes[#notes])
 io.write("ALL HUD TESTS PASSED\n")
